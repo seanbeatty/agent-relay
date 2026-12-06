@@ -1,0 +1,425 @@
+#!/usr/bin/env bash
+# fileshare -- move ad-hoc files between machines via a private S3-compatible bucket
+# (built for Cloudflare R2; any S3 endpoint that accepts SigV4 works).
+#
+# WHY THIS EXISTS. Two machines that cannot reach each other directly (NAT, no inbound
+# TCP) can still both make OUTBOUND https calls to a third point. An object bucket is
+# that third point, so this works where a peer-to-peer transport cannot.
+#
+# CREDENTIALS ARE MACHINE-LOCAL AND NEVER IN A REPO. Config is read from $FILESHARE_ENV
+# (default ${XDG_CONFIG_HOME:-$HOME/.config}/fileshare/env).
+#
+# THREE RULES ENFORCED HERE, EACH FROM A REAL INCIDENT:
+#   1. Never swallow an error. Every call checks its HTTP status explicitly.
+#      An empty catch is how a degradation comes to look like health.
+#   2. "Empty" and "unreachable" must never render the same. `ls` on an empty
+#      bucket says so; `ls` that could not reach the endpoint exits non-zero (3)
+#      and says that instead.
+#   3. A green result at one layer says nothing about another. Reaching the API
+#      is not the same as the object existing; `get` verifies it wrote bytes.
+set -uo pipefail
+
+PROG="${0##*/}"
+ENV_FILE="${FILESHARE_ENV:-${XDG_CONFIG_HOME:-$HOME/.config}/fileshare/env}"
+
+die() { printf '%s: %s\n' "$PROG" "$*" >&2; exit 1; }
+
+usage_text() {
+  cat <<USAGE
+usage: $PROG <command> [args]
+
+  send <file> [remote-name]  upload WITH its sha256 attached, for a relay transfer
+  recv <remote-name> [dest]  download, verify the sha256, and delete the remote
+                             copy ONLY if it matched
+  put <file> [remote-name]   upload a file, no checksum (default name: basename)
+  get <remote-name> [dest]   download to dest (default: ./<remote-name>)
+  ls [--long] [prefix]       list objects (all pages), optionally under a prefix; --long adds a TAB and
+                             the object's LastModified timestamp (ISO 8601, UTC)
+  rm <remote-name>           delete an object
+  check                      verify credentials and reachability, write nothing
+
+Config: $ENV_FILE  (override with FILESHARE_ENV; keep it mode 600, never commit it)
+  R2_ACCESS_KEY_ID=...
+  R2_SECRET_ACCESS_KEY=...
+  R2_BUCKET=...
+  and one of:
+  R2_ACCOUNT_ID=...          (Cloudflare R2: host is <id>.r2.cloudflarestorage.com)
+  FILESHARE_ENDPOINT=...     (any S3 endpoint: host[:port] or https://host[:port])
+  FILESHARE_REGION=...       (optional SigV4 region, default "auto")
+
+Exit codes: 0 ok, 1 failure, 2 usage, 3 endpoint unreachable, 4 recv downloaded
+but could not verify (no checksum), so the remote copy was kept, 5 object not found
+(HTTP 404 NoSuchKey on get/rm/recv; decided from the status, never from message text),
+6 recv verified and saved the file but the remote object changed since the download,
+so it was NOT deleted.
+USAGE
+}
+usage() { usage_text >&2; exit 2; }
+
+load_config() {
+  [ -f "$ENV_FILE" ] || die "no config at $ENV_FILE -- run '$PROG check' for what it needs"
+  # Refuse a world-readable secrets file rather than warning about it.
+  #
+  # GNU stat FIRST. BSD's -f and GNU's -f mean different things: on GNU, -f is
+  # "display filesystem status", so it prints a filesystem dump to stdout AND
+  # exits non-zero, and a BSD-first probe concatenates that dump with the real
+  # mode. The tool could not run on any
+  # non-Mac machine. GNU -c fails cleanly with no stdout on macOS, so trying it
+  # first is safe in both directions.
+  #
+  # And on Windows the POSIX mode is not the permission that applies at all:
+  # MSYS mounts NTFS with noacl, so chmod is a silent no-op and the file reports
+  # 644 forever while being correctly protected by NTFS ACLs. A gate that would
+  # reject a properly-protected file and equally accept a badly-protected one is
+  # worse than no gate, because it looks like a control. So it is skipped there
+  # and says so, rather than being quietly loosened everywhere.
+  case "${OSTYPE:-}$(uname -s 2>/dev/null)" in
+    *MSYS*|*MINGW*|*CYGWIN*|*msys*|*cygwin*)
+      printf '%s: note: POSIX mode is not enforced on this platform (NTFS ACLs apply); not checking it.\n' "$PROG" >&2
+      ;;
+    *)
+      local mode
+      mode="$(stat -c '%a' "$ENV_FILE" 2>/dev/null || stat -f '%Lp' "$ENV_FILE" 2>/dev/null || echo '')"
+      case "$mode" in
+        ''|600|400) : ;;
+        *) die "$ENV_FILE is mode $mode; it holds a secret. chmod 600 it and retry." ;;
+      esac
+      ;;
+  esac
+  # shellcheck disable=SC1090
+  . "$ENV_FILE"
+  # FILESHARE_ENDPOINT wins; otherwise derive the Cloudflare R2 host from R2_ACCOUNT_ID.
+  if [ -z "${FILESHARE_ENDPOINT:-}" ] && [ -n "${R2_ACCOUNT_ID:-}" ]; then
+    FILESHARE_ENDPOINT="${R2_ACCOUNT_ID}.r2.cloudflarestorage.com"
+  fi
+  for v in R2_ACCESS_KEY_ID R2_SECRET_ACCESS_KEY R2_BUCKET; do
+    [ -n "${!v:-}" ] || die "$v is unset in $ENV_FILE"
+  done
+  [ -n "${FILESHARE_ENDPOINT:-}" ] || die "neither FILESHARE_ENDPOINT nor R2_ACCOUNT_ID is set in $ENV_FILE"
+  case "$FILESHARE_ENDPOINT" in
+    http://*|https://*) HOST="$FILESHARE_ENDPOINT" ;;
+    *) HOST="https://$FILESHARE_ENDPOINT" ;;
+  esac
+  BASE="${HOST%/}/${R2_BUCKET}"
+}
+
+# Object keys go into the URL, and SigV4 signs the canonical URI. An unencoded
+# '+', '&', '#', '%' etc. makes curl's signature disagree with R2's, which R2
+# answers with 403 SignatureDoesNotMatch -- indistinguishable from a bad token
+# unless you read the body. A space broke the URL
+# outright (curl exit 3). Keep RFC 3986 unreserved bytes (and '/' for a key, not for a query
+# value), percent-encode every other BYTE of the UTF-8 form. The bytes come from od, not from
+# bash string indexing: on bash 3.2 ${s:i:1} and printf "'c" work on locale characters, so
+# an e-acute or a CJK character was encoded as one wrong value instead of its UTF-8 bytes.
+urlenc_bytes() { # string, keep-slash(0|1)
+  local out="" h c
+  for h in $(printf '%s' "$1" | LC_ALL=C od -An -v -tx1); do
+    case "$h" in
+      2f) if [ "$2" = 1 ]; then out="$out/"; else out="$out%2F"; fi ;;
+      2d|2e|5f|7e|3[0-9]|4[1-9a-f]|5[0-9a]|6[1-9a-f]|7[0-9a]) printf -v c "\\x$h"; out="$out$c" ;;
+      *) out="$out%$(printf '%02X' "0x$h")" ;;
+    esac
+  done
+  printf '%s' "$out"
+}
+urlenc() { urlenc_bytes "$1" 1; }
+urlenc_q() { urlenc_bytes "$1" 0; }
+
+# A key with a '.' or '..' component would escape its prefix once curl sends it as-is (--path-as-is).
+checkname() {
+  case "/$1/" in
+    */../*|*/./*) die "refusing key '$1': '.' and '..' path components are not allowed" ;;
+  esac
+}
+
+objurl() { printf '%s/%s' "$BASE" "$(urlenc "$1")"; }
+
+# Escape a value for a double-quoted curl config string.
+cfgesc() { local v="$1"; v="${v//\\/\\\\}"; v="${v//\"/\\\"}"; printf '%s' "$v"; }
+
+# Every request goes through here so no call site can forget to check status.
+# Prints the HTTP code on stdout; body (if any) goes to the file named in $2.
+r2() {
+  local method="$1" url="$2" bodyfile="$3"; shift 3
+  local code
+  # The credentials go to curl as a config file on STDIN, never as an argument: argv is
+  # world-readable in ps for the life of the call. (A here-string is written by the shell before
+  # curl runs: no pipe race with a curl that never reads it. Bash 3.2 backs it with an unlinked
+  # 0600 temp file for that instant; newer bash uses a pipe.)
+  code="$(curl -sS --path-as-is -X "$method" \
+      --aws-sigv4 "aws:amz:${FILESHARE_REGION:-auto}:s3" \
+      --config - \
+      -o "$bodyfile" -w '%{http_code}' \
+      "$@" "$url" 2>"$bodyfile.err" <<<"user = \"$(cfgesc "$R2_ACCESS_KEY_ID"):$(cfgesc "$R2_SECRET_ACCESS_KEY")\"")"
+  local rc=$?
+  if [ $rc -ne 0 ]; then
+    # curl itself failed: DNS, TLS, no route. This is "no signal", not "no data".
+    printf '%s: cannot reach R2/S3 endpoint (curl exit %s): %s\n' "$PROG" "$rc" \
+      "$(tr -d '\r' < "$bodyfile.err" | head -2 | tr '\n' ' ')" >&2
+    rm -f "$bodyfile.err"
+    return 3
+  fi
+  rm -f "$bodyfile.err"
+  printf '%s' "$code"
+  return 0
+}
+
+need_ok() { # code, what, bodyfile [nokey] -- turn a non-2xx into a loud failure naming the code
+  local code="$1" what="$2" body="$3"
+  case "$code" in
+    2*) return 0 ;;
+    403)
+      # Name R2's own reason: a signature mismatch is a client bug, not a token problem.
+      local rc; rc="$( [ -s "$body" ] && tr -d '\r\n' < "$body" | sed -n 's/.*<Code>\([^<]*\)<\/Code>.*/\1/p' )"
+      case "$rc" in
+        # R2 also says SignatureDoesNotMatch for a wrong secret key.
+        SignatureDoesNotMatch) die "$what: 403 SignatureDoesNotMatch -- wrong secret key, or a name this tool mis-signed. Run '$PROG check': if it passes, the keys are fine and it is the name (a bug here)" ;;
+        "") die "$what: 403 denied (no reason in body) -- the token may lack Object Read/Write on '$R2_BUCKET', or the keys are wrong" ;;
+        *)  die "$what: 403 $rc -- the token may lack Object Read/Write on '$R2_BUCKET', or the keys are wrong" ;;
+      esac ;;
+    404)
+      # Decided from the HTTP status, never from words in a message. A missing OBJECT exits 5 so a
+      # caller can tell "not there" from "the call failed"; a missing bucket (or a listing, which has
+      # no object to miss) is an ordinary failure.
+      local nk; nk="$( [ -s "$body" ] && tr -d '\r\n' < "$body" | sed -n 's/.*<Code>\([^<]*\)<\/Code>.*/\1/p' )"
+      if [ "${4:-}" = nokey ] || [ "$nk" = NoSuchBucket ]; then
+        die "$what: 404 -- bucket '$R2_BUCKET' not found"
+      fi
+      printf '%s: %s: 404 -- bucket '"'"'%s'"'"' or object not found\n' "$PROG" "$what" "$R2_BUCKET" >&2
+      exit 5 ;;
+    "")  die "$what: no HTTP status returned; treat as unreachable, not as empty" ;;
+    *)   die "$what: HTTP $code$( [ -s "$body" ] && printf ' -- %s' "$(tr -d '\r\n' < "$body" | head -c 300)" )" ;;
+  esac
+}
+
+cmd_check() {
+  load_config
+  local body; body="$(mktemp)"
+  local code; code="$(r2 GET "${BASE}?list-type=2&max-keys=1" "$body")" || { rm -f "$body"; exit 3; }
+  need_ok "$code" "check" "$body" nokey
+  printf 'ok: reached bucket %s as %s (HTTP %s)\n' "$R2_BUCKET" "${R2_ACCESS_KEY_ID:0:6}..." "$code"
+  rm -f "$body"
+}
+
+cmd_put() {
+  [ $# -ge 1 ] || usage
+  local src="$1" name="${2:-}"
+  [ -f "$src" ] || die "no such file: $src"
+  [ -n "$name" ] || { bs='\'; name="${src##*/}"; name="${name##*"$bs"}"; }  # strip a / or a Windows backslash dir
+  checkname "$name"
+  load_config
+  local body; body="$(mktemp)"
+  local code; code="$(r2 PUT "$(objurl "$name")" "$body" --upload-file "$src")" || { rm -f "$body"; exit 3; }
+  need_ok "$code" "put $name" "$body"
+  rm -f "$body"
+  printf 'put %s (%s bytes) -> %s\n' "$name" "$(wc -c < "$src" | tr -d ' ')" "$R2_BUCKET"
+}
+
+cmd_get() {
+  [ $# -ge 1 ] || usage
+  local name="$1" dest="${2:-./$1}"
+  checkname "$name"
+  load_config
+  local tmp; tmp="$(mktemp)"
+  local code; code="$(r2 GET "$(objurl "$name")" "$tmp")" || { rm -f "$tmp"; exit 3; }
+  need_ok "$code" "get $name" "$tmp"
+  # A 200 is not proof of content. Verify bytes landed before claiming success.
+  [ -s "$tmp" ] || die "get $name: HTTP 200 but zero bytes written -- refusing to report success"
+  mv "$tmp" "$dest" || die "could not write $dest"
+  printf 'get %s (%s bytes) -> %s\n' "$name" "$(wc -c < "$dest" | tr -d ' ')" "$dest"
+}
+
+cmd_ls() {
+  local long=0 prefix=""
+  while [ $# -gt 0 ]; do
+    case "$1" in
+      --long) long=1 ;;
+      -*) usage ;;
+      *) prefix="$1" ;;
+    esac
+    shift
+  done
+  load_config
+  local body; body="$(mktemp)"
+  local tok="" lines="" page=0 q code more
+  # ListObjectsV2 returns at most 1000 keys a page. Follow NextContinuationToken until the listing is
+  # complete; a truncated page with no token is an error, never a silently short list.
+  while :; do
+    page=$((page + 1))
+    q="list-type=2"
+    [ -n "$tok" ] && q="continuation-token=$(urlenc_q "$tok")&$q"
+    [ -n "$prefix" ] && q="$q&prefix=$(urlenc_q "$prefix")"
+    code="$(r2 GET "${BASE}?$q" "$body")" || { rm -f "$body"; exit 3; }
+    need_ok "$code" "ls" "$body" nokey
+    # S3 XML-escapes keys; decode (below) so a listed name can be passed straight to recv.
+    if [ "$long" = 1 ]; then
+      more="$(tr '<' '\n' < "$body" | awk '/^Key>/{k=substr($0,5)} /^LastModified>/{print k "\t" substr($0,14)}')"
+    else
+      more="$(tr '<' '\n' < "$body" | sed -n 's/^Key>//p')"
+    fi
+    [ -z "$more" ] || lines="$lines$more"$'\n'
+    if tr '<' '\n' < "$body" | grep -q '^IsTruncated>true'; then
+      tok="$(tr '<' '\n' < "$body" | sed -n 's/^NextContinuationToken>//p' | head -1 \
+        | sed -e 's/&lt;/</g' -e 's/&gt;/>/g' -e 's/&quot;/"/g' -e "s/&apos;/'/g" -e 's/&amp;/\&/g')"
+      [ -n "$tok" ] || { rm -f "$body"; die "ls: truncated listing with no continuation token; refusing to return a partial list"; }
+      [ "$page" -lt 100000 ] || { rm -f "$body"; die "ls: more than 100000 pages; giving up"; }
+    else
+      break
+    fi
+  done
+  local keys
+  keys="$(printf '%s' "$lines" | sed -e 's/&lt;/</g' -e 's/&gt;/>/g' -e 's/&quot;/"/g' -e "s/&apos;/'/g" -e 's/&amp;/\&/g')"
+  if [ -z "$keys" ]; then
+    # RULE 2: this is a real, reachable, empty bucket -- and it says so.
+    if [ -n "$prefix" ]; then
+      printf '(bucket %s has no objects under prefix %s -- reached it, HTTP %s)\n' "$R2_BUCKET" "$prefix" "$code"
+    else
+      printf '(bucket %s is empty -- reached it, HTTP %s)\n' "$R2_BUCKET" "$code"
+    fi
+  else
+    printf '%s\n' "$keys"
+  fi
+  rm -f "$body"
+}
+
+cmd_rm() {
+  [ $# -ge 1 ] || usage
+  local name="$1"
+  checkname "$name"
+  load_config
+  local body; body="$(mktemp)"
+  local code; code="$(r2 DELETE "$(objurl "$name")" "$body")" || { rm -f "$body"; exit 3; }
+  need_ok "$code" "rm $name" "$body"
+  rm -f "$body"
+  printf 'rm %s\n' "$name"
+}
+
+etag_of() { tr -d "\r" < "$1" | sed -n 's/^[Ee][Tt][Aa][Gg]: *//p' | head -1; }
+
+sha256_of() {
+  # Hash stdin, not the path: GNU sha256sum prefixes the digest with a backslash when the
+  # path contains a backslash (Windows temp paths), which broke recv's compare.
+  if command -v shasum >/dev/null 2>&1; then shasum -a 256 < "$1" | cut -d" " -f1
+  elif command -v sha256sum >/dev/null 2>&1; then sha256sum < "$1" | cut -d" " -f1
+  else die "no shasum or sha256sum available; cannot verify a transfer"; fi
+}
+
+# send/recv treat R2 as a RELAY, not storage: the checksum travels with the
+# object as metadata, and recv deletes the remote copy only after it has
+# verified the bytes it actually received. A transfer that cannot be proven
+# is never cleaned up -- the copy stays put so it can be retried or inspected.
+cmd_send() {
+  [ $# -ge 1 ] || usage
+  local src="$1" name="${2:-}"
+  [ -f "$src" ] || die "no such file: $src"
+  [ -n "$name" ] || { bs='\'; name="${src##*/}"; name="${name##*"$bs"}"; }  # strip a / or a Windows backslash dir
+  local sum; sum="$(sha256_of "$src")"
+  checkname "$name"
+  load_config
+  local body; body="$(mktemp)"
+  local code; code="$(r2 PUT "$(objurl "$name")" "$body" \
+      --upload-file "$src" -H "x-amz-meta-sha256: $sum")" || { rm -f "$body"; exit 3; }
+  need_ok "$code" "send $name" "$body"
+  # A 2xx on the PUT is not proof the object is retrievable with its metadata.
+  local hdr; hdr="$(mktemp)"
+  code="$(r2 HEAD "$(objurl "$name")" "$body" -D "$hdr" -I)" || { rm -f "$body" "$hdr"; exit 3; }
+  need_ok "$code" "send $name (verify)" "$body"
+  local back; back="$(tr -d "\r" < "$hdr" | sed -n "s/^[Xx]-[Aa][Mm][Zz]-[Mm][Ee][Tt][Aa]-sha256: *//p" | head -1)"
+  rm -f "$body" "$hdr"
+  [ "$back" = "$sum" ] || die "send $name: stored checksum '$back' != '$sum' -- not trusting this transfer"
+  printf "sent %s (%s bytes)\n  sha256 %s\n  recv it with: fileshare recv %s\n" \
+    "$name" "$(wc -c < "$src" | tr -d " ")" "$sum" "$name"
+}
+
+cmd_recv() {
+  [ $# -ge 1 ] || usage
+  local name="$1" dest="${2:-.}"
+  # A directory dest (existing, or spelled with a trailing /) means dest/<basename of the object>.
+  # Resolve it BEFORE downloading: `mv tmp dir` would drop the file in under mktemp's random name.
+  local bs='\' base="${name##*/}"; base="${base##*"$bs"}"
+  if [ -d "$dest" ] || [ "${dest%/}" != "$dest" ]; then
+    [ -d "$dest" ] || die "recv: $dest is not an existing directory"
+    dest="${dest%/}/$base"
+  fi
+  [ -d "$dest" ] && die "recv: $dest is a directory; refusing to overwrite it (remote copy kept)"
+  checkname "$name"
+  load_config
+  local tmp hdr; tmp="$(mktemp)"; hdr="$(mktemp)"
+  local code; code="$(r2 GET "$(objurl "$name")" "$tmp" -D "$hdr")" || { rm -f "$tmp" "$hdr"; exit 3; }
+  need_ok "$code" "recv $name" "$tmp"
+  local want; want="$(tr -d "\r" < "$hdr" | sed -n "s/^[Xx]-[Aa][Mm][Zz]-[Mm][Ee][Tt][Aa]-sha256: *//p" | head -1)"
+  local etag; etag="$(etag_of "$hdr")"
+  rm -f "$hdr"
+  local got; got="$(sha256_of "$tmp")"
+  if [ -z "$want" ]; then
+    mv "$tmp" "$dest" || die "could not write $dest"
+    [ -f "$dest" ] || die "recv: $dest missing after move"
+    printf "recv %s -> %s (sha256 %s)\n" "$name" "$dest" "$got"
+    printf "%s: NOT deleting the remote copy: it carries no checksum, so this transfer cannot be verified.\n" "$PROG" >&2
+    printf "%s: it was probably uploaded with 'put'. Delete it yourself with: %s rm %s\n" "$PROG" "$PROG" "$name" >&2
+    exit 4
+  fi
+  if [ "$want" != "$got" ]; then
+    printf "%s: recv %s: CHECKSUM MISMATCH\n  expected %s\n  got      %s\n" "$PROG" "$name" "$want" "$got" >&2
+    printf "%s: the remote copy is NOT deleted and the download is kept at %s for inspection.\n" "$PROG" "$tmp" >&2
+    exit 1
+  fi
+  mv "$tmp" "$dest" || die "could not write $dest"
+  [ -f "$dest" ] || die "recv: $dest missing after move; remote copy NOT deleted"
+  # Only now, with the received bytes proven, is it safe to remove the relay copy -- and only if it
+  # is still the object we downloaded. A sender may have replaced it since; deleting by name alone
+  # would destroy that newer upload unread. So: HEAD right before the DELETE and compare ETags, then
+  # DELETE with If-Match: <etag> so a store that supports conditional delete closes the remaining
+  # window too (412 = changed). A store that rejects If-Match (400/405/501) gets the plain DELETE,
+  # which leaves only the HEAD-to-DELETE gap. No ETag on the GET: no condition is possible, so say so.
+  local body; body="$(mktemp)"
+  local kept=0
+  if [ -n "$etag" ]; then
+    local h2; h2="$(mktemp)"
+    code="$(r2 HEAD "$(objurl "$name")" "$body" -D "$h2" -I)" || { rm -f "$body" "$h2"; \
+      printf "%s: file is at %s and verified, but the remote copy could not be checked for deletion.\n" "$PROG" "$dest" >&2; exit 3; }
+    if [ "$code" = 404 ]; then
+      rm -f "$body" "$h2"
+      printf "recv %s -> %s\n  sha256 %s VERIFIED\n  remote copy already gone\n" "$name" "$dest" "$got"
+      return 0
+    fi
+    need_ok "$code" "recv $name (pre-delete check)" "$body"
+    [ "$(etag_of "$h2")" = "$etag" ] || kept=1
+    rm -f "$h2"
+    if [ "$kept" = 0 ]; then
+      code="$(r2 DELETE "$(objurl "$name")" "$body" -H "If-Match: $etag")" || { rm -f "$body"; \
+        printf "%s: file is at %s and verified, but the remote copy could not be deleted.\n" "$PROG" "$dest" >&2; exit 3; }
+      case "$code" in
+        412) kept=1 ;;
+        400|405|501) code="$(r2 DELETE "$(objurl "$name")" "$body")" || { rm -f "$body"; exit 3; } ;;
+      esac
+    fi
+  else
+    printf "%s: note: the server sent no ETag, so the delete cannot be conditional on the version fetched.\n" "$PROG" >&2
+    code="$(r2 DELETE "$(objurl "$name")" "$body")" || { rm -f "$body"; \
+      printf "%s: file is at %s and verified, but the remote copy could not be deleted.\n" "$PROG" "$dest" >&2; exit 3; }
+  fi
+  if [ "$kept" = 1 ]; then
+    rm -f "$body"
+    printf "recv %s -> %s\n  sha256 %s VERIFIED\n" "$name" "$dest" "$got"
+    printf "%s: the remote object CHANGED after this download, so it was NOT deleted (a newer upload is kept). Receive it again.\n" "$PROG" >&2
+    exit 6
+  fi
+  need_ok "$code" "recv $name (cleanup)" "$body"
+  rm -f "$body"
+  printf "recv %s -> %s\n  sha256 %s VERIFIED\n  remote copy deleted\n" "$name" "$dest" "$got"
+}
+
+[ $# -ge 1 ] || usage
+sub="$1"; shift
+case "$sub" in
+  send) cmd_send "$@" ;;
+  recv) cmd_recv "$@" ;;
+  put) cmd_put "$@" ;;
+  get) cmd_get "$@" ;;
+  ls) cmd_ls "$@" ;;
+  rm) cmd_rm "$@" ;;
+  check) cmd_check "$@" ;;
+  -h|--help|help) usage_text; exit 0 ;;
+  *) die "unknown command: $sub (try --help)" ;;
+esac

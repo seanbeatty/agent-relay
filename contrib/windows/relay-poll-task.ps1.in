@@ -1,0 +1,25 @@
+# Registers a per-user scheduled task that runs "relay poll" at logon and restarts it on failure.
+# Run from PowerShell as the user (no elevation needed). Remove with:
+#   Unregister-ScheduledTask -TaskName '@LABEL@' -Confirm:$false
+# Every substituted value below sits in a single-quoted literal with its single quotes doubled.
+$ErrorActionPreference = 'Stop'
+$py       = '@PYTHON@'
+$relay    = '@RELAY_BIN@'
+$home_    = '@HOME@'
+$usePath  = @USEPATH@
+$svcPath  = '@PATH@'
+if ($usePath -eq 1) {
+  # --path given: run through powershell so the poller starts with that PATH (EncodedCommand avoids quoting layers)
+  $q = { param($s) "'" + $s.Replace("'", "''") + "'" }
+  $cmd = '$env:PATH = ' + (& $q $svcPath) + '; & ' + (& $q $py) + ' ' + (& $q $relay) + ' poll; exit $LASTEXITCODE'
+  $enc = [Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes($cmd))
+  $action = New-ScheduledTaskAction -Execute 'powershell.exe' -Argument ('-NoProfile -NonInteractive -EncodedCommand ' + $enc) -WorkingDirectory $home_
+} else {
+  $action = New-ScheduledTaskAction -Execute $py -Argument ('"' + $relay + '" poll') -WorkingDirectory $home_
+}
+$trigger  = New-ScheduledTaskTrigger -AtLogOn -User $env:USERNAME
+$settings = New-ScheduledTaskSettingsSet -RestartCount 999 -RestartInterval (New-TimeSpan -Minutes 1) `
+  -ExecutionTimeLimit ([TimeSpan]::Zero) -MultipleInstances IgnoreNew -StartWhenAvailable `
+  -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries
+Register-ScheduledTask -TaskName '@LABEL@' -Action $action -Trigger $trigger -Settings $settings -Force | Out-Null
+Start-ScheduledTask -TaskName '@LABEL@'

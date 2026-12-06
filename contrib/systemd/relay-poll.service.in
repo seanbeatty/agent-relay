@@ -1,0 +1,15 @@
+[Unit]
+Description=relay poll (per-host receiver loop)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+ExecStart="@PYTHON@" "@RELAY_BIN@" poll
+WorkingDirectory=@HOMEWD@
+Environment="PATH=@PATH@"
+Restart=always
+RestartSec=10
+
+[Install]
+WantedBy=default.target

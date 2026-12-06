@@ -1,0 +1,1 @@
+{"success":true,"message":"“Relay courier shape probe to relay-prep” → relay-prep (another Claude session on this machine; in that session's inbox, not yet read by its Claude — a [Cross-session delivery notice] follows if that session holds it (usually a different permission mode) or refuses it)","msg_id":"6191e5b3-1a55-4880-8364-2d8893ec5d71"}

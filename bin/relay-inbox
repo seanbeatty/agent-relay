@@ -1,0 +1,49 @@
+#!/usr/bin/env python3
+"""relay-inbox -- the per-session end of relay v2. Zero model calls.
+
+WHY
+relay v1 delivered through a headless `claude -p --model haiku` call, because a poller
+is a different process and cannot write into another session's inbox: that needs the
+session's own messaging token. Reading ~/.claude/sessions/*.key instead is not ours to do
+(a format we do not own).
+
+A hook, though, runs INSIDE the session and has CLAUDE_CODE_MESSAGING_SOCKET and
+CLAUDE_CODE_MESSAGING_TOKEN in its env. That is how a hook can post into its own session. So each session runs a tiny bridge, started from its own hook:
+
+    relay poll (host poller)                     relay-inbox run (one per live session)
+      resolves <to> -> sessionId                   watches <state>/spool/<sid>/
+      writes <state>/spool/<sid>/<id>.json  -->    post()s the text into its OWN inbox
+      reads <state>/spool/<sid>/done/<id>.json <-- writes done/<id>.json {ok, detail, at}
+      writes the "delivered" receipt to R2         exits when its session's pid dies
+
+USAGE
+    relay-inbox ensure      from a SessionStart or Stop hook (reads the hook JSON on stdin
+                            for session_id). Starts a bridge for this session if none is
+                            alive. Always exits 0 and fast: a hook must never block a turn.
+    relay-inbox run --sid <id> --sock <path>     the bridge loop (started by ensure)
+    relay-inbox status      bridges on this host and whether each is alive
+
+ENV
+    RELAY_STATE_DIR      default ~/.claude/relay
+    RELAY_SESSIONS_DIR   default $CLAUDE_CONFIG_DIR/sessions, else ~/.claude/sessions
+    RELAY_INBOX_ONCE=1   run: one pass then exit (tests)
+    RELAY_ASSUME_ALIVE=1 skip pid checks (tests)
+    RELAY_INBOX_NOSPAWN=1  ensure: print the command instead of starting it (tests)
+
+Registering the hook is a settings.json change, which is the operator's to make.
+"""
+import os
+import sys
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+sys.path.insert(0, HERE)
+from relaylib import relay_bridge  # noqa: E402
+
+
+def main():
+    usage = __doc__.split("USAGE", 1)[1].split("ENV", 1)[0].strip()
+    return relay_bridge.main(sys.argv[1:], os.path.abspath(__file__), usage)
+
+
+if __name__ == "__main__":
+    sys.exit(main())

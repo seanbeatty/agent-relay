@@ -1,0 +1,75 @@
+#!/usr/bin/env bash
+# pad -- one-slot cross-machine clipboard, relayed through fileshare's R2 bucket.
+#
+#   pad copy [text...]   push: args, else piped stdin, else the system clipboard
+#   pad paste            pull into the system clipboard and print it
+#   pad show             print it, clipboard untouched
+#   pad clear            delete the slot
+#
+# One slot (_pad.txt), last write wins. It persists until `pad clear` or the next
+# copy, so paste works any number of times on any machine.
+# Refuses text that looks like a credential (send credentials some other way); --force overrides.
+set -u
+PROG="${0##*/}"
+HERE="$(cd "$(dirname "$0")" && pwd)"
+# fileshare lives next to this script; PAD_FILESHARE (or RELAY_FILESHARE) points elsewhere. FILESHARE_ENV names its env file.
+FS="${PAD_FILESHARE:-${RELAY_FILESHARE:-$HERE/fileshare}}"
+[ -f "$FS" ] || { printf '%s: fileshare not found at %s\n' "$PROG" "$FS" >&2; exit 1; }
+SLOT="${PAD_SLOT:-_pad.txt}"
+die() { printf '%s: %s\n' "$PROG" "$*" >&2; exit 1; }
+
+is_windows() { case "$(uname -s)" in MINGW*|MSYS*|CYGWIN*) return 0 ;; esac; return 1; }
+host_label() { scutil --get LocalHostName 2>/dev/null || hostname; }
+
+clip_get() {
+  if command -v pbpaste >/dev/null 2>&1; then pbpaste
+  elif is_windows; then powershell.exe -NoProfile -Command "[Console]::OutputEncoding=[Text.Encoding]::UTF8; Get-Clipboard -Raw" | tr -d '\r'
+  elif command -v wl-paste >/dev/null 2>&1; then wl-paste -n
+  elif command -v xclip >/dev/null 2>&1; then xclip -o -selection clipboard
+  else die "no clipboard tool here -- pipe text in or pass it as args"; fi
+}
+
+clip_set() {
+  if command -v pbcopy >/dev/null 2>&1; then pbcopy
+  elif is_windows; then powershell.exe -NoProfile -Command "[Console]::InputEncoding=[Text.Encoding]::UTF8; Set-Clipboard -Value ([Console]::In.ReadToEnd())"
+  elif command -v wl-copy >/dev/null 2>&1; then wl-copy
+  elif command -v xclip >/dev/null 2>&1; then xclip -selection clipboard
+  else return 1; fi
+}
+
+looks_secret() {
+  grep -qE '(ghp_|gho_|github_pat_|sk-[A-Za-z0-9_-]{16,}|sk-ant-|xox[abposr]-|AKIA[0-9A-Z]{16}|-----BEGIN [A-Z ]*PRIVATE KEY)' "$1"
+}
+
+force=0
+args=()
+for a in "$@"; do [ "$a" = "--force" ] && force=1 || args+=("$a"); done
+set -- ${args[@]+"${args[@]}"}
+cmd="${1:-}"; [ $# -gt 0 ] && shift
+
+tmp="$(mktemp)"; trap 'rm -f "$tmp"' EXIT
+
+case "$cmd" in
+  copy|c)
+    if [ $# -gt 0 ]; then printf '%s\n' "$*" > "$tmp"
+    elif [ ! -t 0 ]; then cat > "$tmp"
+    else clip_get > "$tmp"; fi
+    [ -s "$tmp" ] || die "nothing to copy (empty clipboard/input)"
+    if [ "$force" = 0 ] && looks_secret "$tmp"; then
+      die "that looks like a credential -- not relaying it (--force to override)"
+    fi
+    "$FS" put "$tmp" "$SLOT" >/dev/null || die "upload failed"
+    printf 'pad: copied %s bytes from %s\n' "$(wc -c < "$tmp" | tr -d ' ')" "$(host_label)"
+    ;;
+  paste|p|show|s)
+    "$FS" get "$SLOT" "$tmp" >/dev/null 2>&1 || die "slot empty or unreachable (try: $FS check)"
+    if [ "$cmd" = paste ] || [ "$cmd" = p ]; then
+      clip_set < "$tmp" || printf 'pad: no clipboard tool here, printing only\n' >&2
+    fi
+    cat "$tmp"
+    ;;
+  clear)
+    "$FS" rm "$SLOT" >/dev/null || die "clear failed"; echo "pad: cleared" ;;
+  *)
+    sed -n '2,11p' "$0" | sed 's/^# \{0,1\}//' >&2; exit 2 ;;
+esac

@@ -1,0 +1,116 @@
+#!/usr/bin/env bash
+# relay-install-service: render a per-user service unit that keeps "relay poll" alive.
+#   relay-install-service [--dry-run] [--uninstall] [--load] [--os macos|linux|windows]
+#                         [--python PATH] [--label NAME] [--path PATH]
+# --path sets the PATH the poller runs with (all three platforms; on Windows it is applied only when given).
+# Writes only the unit file. It never runs launchctl/systemctl/PowerShell unless --load is given;
+# otherwise it prints the exact command. bash 3.2 and BSD sed safe.
+set -u
+here="$(cd "$(dirname "$0")" && pwd)"
+root="$(dirname "$here")"
+relay_bin="$here/relay"
+dry=0; un=0; load=0; os=""; py=""; label=""; svc_path=""
+
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --dry-run) dry=1;; --uninstall) un=1;; --load) load=1;;
+    --os) os="${2:-}"; shift;; --python) py="${2:-}"; shift;;
+    --label) label="${2:-}"; shift;; --path) svc_path="${2:-}"; shift;;
+    -h|--help) sed -n 2,6p "$0"; exit 0;;
+    *) echo "relay-install-service: unknown option $1" >&2; exit 2;;
+  esac
+  shift
+done
+
+if [ -z "$os" ]; then
+  case "$(uname -s)" in
+    Darwin) os=macos;; Linux) os=linux;;
+    MINGW*|MSYS*|CYGWIN*) os=windows;;
+    *) echo "relay-install-service: unsupported OS $(uname -s)" >&2; exit 1;;
+  esac
+fi
+[ -n "$py" ] || py="$(command -v python3 || true)"
+[ -n "$py" ] || { echo "relay-install-service: python3 not found (use --python)" >&2; exit 1; }
+svc_path_arg="$svc_path"
+[ -n "$svc_path" ] || svc_path="$PATH"
+home="${HOME:?HOME not set}"
+
+case "$os" in
+  macos)   [ -n "$label" ] || label="relay-poll"; tmpl="$root/contrib/launchd/relay-poll.plist.in"
+           target="$home/Library/LaunchAgents/$label.plist"
+           mkdir -p "$home/Library/Logs" 2>/dev/null || true
+           load_cmd="launchctl bootstrap gui/$(id -u) $target"
+           unload_cmd="launchctl bootout gui/$(id -u)/$label";;
+  linux)   [ -n "$label" ] || label="relay-poll"; tmpl="$root/contrib/systemd/relay-poll.service.in"
+           target="${XDG_CONFIG_HOME:-$home/.config}/systemd/user/$label.service"
+           load_cmd="systemctl --user daemon-reload && systemctl --user enable --now $label.service"
+           unload_cmd="systemctl --user disable --now $label.service";;
+  windows) [ -n "$label" ] || label="relay-poll"; tmpl="$root/contrib/windows/relay-poll-task.ps1.in"
+           target="$home/.relay/$label-task.ps1"
+           # Git Bash/MSYS paths mean nothing to a native scheduled task: convert when cygpath exists
+           wpath_given=0; [ -n "$svc_path_arg" ] && wpath_given=1
+           if command -v cygpath >/dev/null 2>&1; then
+             relay_bin="$(cygpath -w "$relay_bin")"; py="$(cygpath -w "$py")"; home_w="$(cygpath -w "$home")"
+             target_w="$(cygpath -w "$target")"
+             [ "$wpath_given" = 1 ] && svc_path="$(cygpath -wp "$svc_path")"
+           else home_w="$home"; target_w="$target"; fi
+           home="$home_w"
+           load_cmd="powershell -NoProfile -ExecutionPolicy Bypass -File '$(printf '%s' "$target_w" | sed "s/'/''/g")'"
+           unload_cmd="powershell -NoProfile -Command \"Unregister-ScheduledTask -TaskName '$(printf '%s' "$label" | sed "s/'/''/g")' -Confirm:\\\$false\"";;
+  *) echo "relay-install-service: unknown --os $os" >&2; exit 2;;
+esac
+
+if [ "$un" = 1 ]; then
+  if [ "$dry" = 1 ]; then echo "would remove $target"; echo "stop first with: $unload_cmd"; exit 0; fi
+  rm -f "$target" && echo "removed $target"
+  echo "if it was loaded, stop it with: $unload_cmd"
+  exit 0
+fi
+
+[ -f "$tmpl" ] || { echo "relay-install-service: missing template $tmpl" >&2; exit 1; }
+
+# escape a value for use as a sed replacement (delimiter |)
+esc() { printf '%s' "$1" | sed -e 's/[\\&|]/\\&/g'; }
+# XML text (plist)
+xml() { printf '%s' "$1" | sed -e 's/&/\&amp;/g' -e 's/</\&lt;/g' -e 's/>/\&gt;/g'; }
+# systemd: value goes inside double quotes: escape \ " and the % specifier and $ expansion
+sdq() { printf '%s' "$1" | sed -e 's/\\/\\\\/g' -e 's/"/\\"/g' -e 's/%/%%/g' -e 's/\$/$$/g'; }
+# PowerShell single-quoted literal body: double each single quote
+psq() { printf '%s' "$1" | sed -e "s/'/''/g"; }
+# the unquoted systemd WorkingDirectory only needs % escaped
+sdw() { printf '%s' "$1" | sed -e 's/%/%%/g'; }
+v() { case "$os" in macos) xml "$1";; linux) sdq "$1";; windows) psq "$1";; *) printf '%s' "$1";; esac; }
+if [ "$os" = windows ]; then
+  # the launch action carries PATH only when --path was given; encoded so no quoting layer can break it
+  if [ "$wpath_given" = 1 ]; then pathline="1"; else pathline="0"; svc_path=""; fi
+else pathline=0; fi
+rendered="$(sed \
+  -e "s|@RELAY_BIN@|$(esc "$(v "$relay_bin")")|g" \
+  -e "s|@PYTHON@|$(esc "$(v "$py")")|g" \
+  -e "s|@HOMEWD@|$(esc "$(sdw "$home")")|g" \
+  -e "s|@HOME@|$(esc "$(v "$home")")|g" \
+  -e "s|@PATH@|$(esc "$(v "$svc_path")")|g" \
+  -e "s|@USEPATH@|$pathline|g" \
+  -e "s|@LABEL@|$(esc "$(v "$label")")|g" "$tmpl")"
+
+if [ "$dry" = 1 ]; then
+  echo "# target: $target"
+  printf '%s\n' "$rendered"
+  echo "# load with: $load_cmd"
+  exit 0
+fi
+
+mkdir -p "$(dirname "$target")"
+printf '%s\n' "$rendered" > "$target"
+echo "wrote $target"
+if [ "$load" = 1 ]; then
+  echo "loading: $load_cmd"
+  case "$os" in
+    macos) launchctl bootstrap "gui/$(id -u)" "$target";;
+    linux) systemctl --user daemon-reload && systemctl --user enable --now "$label.service";;
+    windows) powershell -NoProfile -ExecutionPolicy Bypass -File "$target";;
+  esac
+else
+  echo "not loaded. to start: $load_cmd"
+  echo "to remove: relay-install-service --uninstall, after: $unload_cmd"
+fi

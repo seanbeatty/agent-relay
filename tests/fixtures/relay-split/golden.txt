@@ -1,0 +1,745 @@
+### poll h1 (heartbeat)  [exit 0]
+stdout:
+poll: 0 delivered
+### sessions  [exit 0]
+stdout:
+s-a                          alpha    aaaa1111  idle
+s-b                          gamma    bbbb2222  busy
+note: 1 live session on this host has no name and cannot be addressed by relay. Name one with `claude --name <name>` at start or `/rename <name>` inside it.
+### resolve name  [exit 0]
+stdout:
+s-a aaaa1111-2222-3333-4444-555566667777
+### resolve persona json  [exit 0]
+stdout:
+{"ok": true, "name": "s-b", "sessionId": "bbbb2222-3333-4444-5555-666677778888"}
+### resolve prefix  [exit 0]
+stdout:
+s-a aaaa1111-2222-3333-4444-555566667777
+### resolve none json  [exit 3]
+stdout:
+{"ok": false, "status": "no-target", "detail": "no live session matches 'zzz' (live: s-a, s-b)", "live": ["s-a", "s-b"], "unnamed_skipped": 1}
+### send courier  [exit 0]
+stdout:
+queued IDX -> s-a@h1
+check: relay status IDX
+### send urgent bridge  [exit 0]
+stdout:
+queued IDX -> s-b@h1 URGENT
+urgent: the operator is paged if this is not read within 5 min -- WARNING: no poller reports an escalation channel, so nobody will be paged; `relay dash` will show it red
+check: relay status IDX
+### send star  [exit 0]
+stdout:
+queued IDX -> *@h1
+check: relay status IDX
+### send nobody  [exit 0]
+stdout:
+queued IDX -> nobody@h1
+check: relay status IDX
+### send alias east, no sid  [exit 4]
+stdout:
+queued IDX -> s-a@host-east
+check: relay status IDX
+NOT DELIVERED YET: queued, but the target looks offline: host-east (no poller ever). It delivers when the poller returns.
+stderr:
+WARNING: no poller heartbeat from host-east ever -- nothing will deliver this until `relay poll` runs there.
+### send all  [exit 0]
+stdout:
+queued IDX -> s-a@h1
+check: relay status IDX
+### send h1,h3 (h3 offline)  [exit 4]
+stdout:
+queued IDX -> s-a@h1
+queued IDX -> s-a@h3
+check: relay status IDX
+NOT DELIVERED YET: queued, but the target looks offline: h3 (no poller ever). It delivers when the poller returns; you get a [relay delivery failure] notice if it fails or sits > 30 min.
+stderr:
+WARNING: no poller heartbeat from h3 ever -- nothing will deliver this until `relay poll` runs there.
+### send bad usage  [exit 2]
+stderr:
+relay: usage: relay send [--urgent] [--escalate-after MIN] <host|all|h1,h2> <to|*> <text...>
+### send bad escalate  [exit 2]
+stderr:
+relay: --escalate-after needs minutes
+### ls  [exit 0]
+stdout:
+relay/inbox/h1/ID1.json
+relay/inbox/h1/ID2.json
+relay/inbox/h1/ID3.json
+relay/inbox/h1/ID4.json
+relay/inbox/h1/ID6.json
+relay/inbox/h1/ID7.json
+relay/inbox/h3/ID7.json
+relay/inbox/host-east/ID5.json
+note: 1 live session on this host has no name and cannot be addressed by relay. Name one with `claude --name <name>` at start or `/rename <name>` inside it.
+heartbeat h1: 0 min ago
+### ls h1  [exit 0]
+stdout:
+relay/inbox/h1/ID1.json
+relay/inbox/h1/ID2.json
+relay/inbox/h1/ID3.json
+relay/inbox/h1/ID4.json
+relay/inbox/h1/ID6.json
+relay/inbox/h1/ID7.json
+note: 1 live session on this host has no name and cannot be addressed by relay. Name one with `claude --name <name>` at start or `/rename <name>` inside it.
+heartbeat h1: 0 min ago
+### poll h1 pass 1  [exit 0]
+stdout:
+poll: 6 delivered
+### poll h1 pass 2  [exit 0]
+stdout:
+poll: 0 delivered
+### poll east (alias inbox)  [exit 0]
+stdout:
+poll: 1 delivered
+### poll h1 (bridge done + read)  [exit 0]
+stdout:
+poll: 0 delivered
+### status all  [exit 0]
+stdout:
+ID1  delivered  NOT READ 0m s-a@h1  TS  msg_id cccc0000-1111 via courier (one haiku call; target has no relay-inbox brid
+ID2  read       s-b@h1  TS  id seen in the target transcript as a user turn
+ID3  fanout     *@h1  TS  sent to 2 live session(s): s-a, s-b
+ID3  delivered  NOT READ 0m s-a@h1  TS  msg_id cccc0000-1111 via courier (one haiku call; target has no relay-inbox brid
+ID3  delivered  NOT READ 0m s-b@h1  TS  inbox write ok via relay-inbox bridge, no model call (socket write ok); not proo
+ID4  no-target  nobody@h1  TS  no live session matches 'nobody' (live: s-a, s-b) (will retry until TTL)
+ID5  delivered  NOT READ 0m s-a@host-east  TS  msg_id cccc0000-1111 via courier (one haiku call; target has no relay-inbox brid
+ID6  delivered  NOT READ 0m s-a@h1  TS  msg_id cccc0000-1111 via courier (one haiku call; target has no relay-inbox brid
+ID7  delivered  NOT READ 0m s-a@h1  TS  msg_id cccc0000-1111 via courier (one haiku call; target has no relay-inbox brid
+ID7  queued     s-a@h3  TS  in R2 inbox, waiting for the h3 poller
+### status id1  [exit 0]
+stdout:
+{
+ "id": "ID1",
+ "to": "s-a",
+ "host": "h1",
+ "status": "delivered",
+ "detail": "msg_id cccc0000-1111 via courier (one haiku call; target has no relay-inbox bridge); not proof it was read",
+ "target": "s-a",
+ "at": "TS",
+ "from": "gamma@h2 (session eeee55)",
+ "from_sid": "eeee5555-6666-7777-8888-999900001111",
+ "from_host": "h2",
+ "sent_epoch": EP
+}
+events:
+  queued     TS  in R2 inbox, waiting for the h1 poller
+  delivered  TS [courier]  msg_id cccc0000-1111 via courier (one haiku call; target has no relay-inbox bridge); not proof it wa
+verdict: DELIVERED, NOT READ after 0 min
+### status id2  [exit 0]
+stdout:
+{
+ "id": "ID2",
+ "to": "s-b",
+ "host": "h1",
+ "status": "read",
+ "detail": "id seen in the target transcript as a user turn",
+ "target": "s-b",
+ "at": "TS",
+ "urgent": true,
+ "from": "gamma@h2 (session eeee55)",
+ "escalate_after_min": 5.0,
+ "from_sid": "eeee5555-6666-7777-8888-999900001111",
+ "from_host": "h2",
+ "sent_epoch": EP
+}
+events:
+  queued     TS  in R2 inbox, waiting for the h1 poller (URGENT)
+  delivered  TS [bridge]  inbox write ok via relay-inbox bridge, no model call (socket write ok); not proof it was read
+  read       TS (transcript 2026-11-04T10:00:00Z)  id seen in the target transcript as a user turn
+verdict: READ
+### status id3  [exit 0]
+stdout:
+{
+ "id": "ID3",
+ "to": "*",
+ "host": "h1",
+ "status": "fanout",
+ "detail": "sent to 2 live session(s): s-a, s-b",
+ "target": null,
+ "at": "TS",
+ "from": "gamma@h2 (session eeee55)",
+ "from_sid": "eeee5555-6666-7777-8888-999900001111",
+ "from_host": "h2",
+ "sent_epoch": EP
+}
+events:
+  queued     TS  in R2 inbox, waiting for the h1 poller
+  fanout     TS  sent to 2 live session(s): s-a, s-b
+verdict: NOT DELIVERED (fanout)
+### status id4  [exit 0]
+stdout:
+{
+ "id": "ID4",
+ "to": "nobody",
+ "host": "h1",
+ "status": "no-target",
+ "detail": "no live session matches 'nobody' (live: s-a, s-b) (will retry until TTL)",
+ "target": null,
+ "at": "TS",
+ "from": "gamma@h2 (session eeee55)",
+ "from_sid": "eeee5555-6666-7777-8888-999900001111",
+ "from_host": "h2",
+ "sent_epoch": EP
+}
+events:
+  queued     TS  in R2 inbox, waiting for the h1 poller
+  no-target  TS  no live session matches 'nobody' (live: s-a, s-b) (will retry until TTL)
+  no-target  TS  no live session matches 'nobody' (live: s-a, s-b) (will retry until TTL)
+verdict: NOT DELIVERED (no-target)
+### status id5  [exit 0]
+stdout:
+{
+ "id": "ID5",
+ "to": "s-a",
+ "host": "host-east",
+ "status": "delivered",
+ "detail": "msg_id cccc0000-1111 via courier (one haiku call; target has no relay-inbox bridge); not proof it was read",
+ "target": "s-a",
+ "at": "TS",
+ "from": "shell@HOSTNAME",
+ "sent_epoch": EP
+}
+events:
+  queued     TS  in R2 inbox, waiting for the host-east poller
+  delivered  TS [courier]  msg_id cccc0000-1111 via courier (one haiku call; target has no relay-inbox bridge); not proof it wa
+verdict: DELIVERED, NOT READ after 0 min
+### status id6  [exit 0]
+stdout:
+--- ID6.h1
+{
+ "id": "ID6",
+ "to": "s-a",
+ "host": "h1",
+ "status": "delivered",
+ "detail": "msg_id cccc0000-1111 via courier (one haiku call; target has no relay-inbox bridge); not proof it was read",
+ "target": "s-a",
+ "at": "TS",
+ "rid": "ID6.h1",
+ "from": "gamma@h2 (session eeee55)",
+ "from_sid": "eeee5555-6666-7777-8888-999900001111",
+ "from_host": "h2",
+ "sent_epoch": EP
+}
+events:
+  queued     TS  in R2 inbox, waiting for the h1 poller
+  delivered  TS [courier]  msg_id cccc0000-1111 via courier (one haiku call; target has no relay-inbox bridge); not proof it wa
+verdict: DELIVERED, NOT READ after 0 min
+### status id7  [exit 0]
+stdout:
+--- ID7.h1
+{
+ "id": "ID7",
+ "to": "s-a",
+ "host": "h1",
+ "status": "delivered",
+ "detail": "msg_id cccc0000-1111 via courier (one haiku call; target has no relay-inbox bridge); not proof it was read",
+ "target": "s-a",
+ "at": "TS",
+ "rid": "ID7.h1",
+ "from": "gamma@h2 (session eeee55)",
+ "from_sid": "eeee5555-6666-7777-8888-999900001111",
+ "from_host": "h2",
+ "sent_epoch": EP
+}
+events:
+  queued     TS  in R2 inbox, waiting for the h1 poller
+  delivered  TS [courier]  msg_id cccc0000-1111 via courier (one haiku call; target has no relay-inbox bridge); not proof it wa
+verdict: DELIVERED, NOT READ after 0 min
+--- ID7.h3
+{
+ "id": "ID7",
+ "to": "s-a",
+ "host": "h3",
+ "status": "queued",
+ "detail": "in R2 inbox, waiting for the h3 poller",
+ "target": null,
+ "at": "TS",
+ "rid": "ID7.h3",
+ "from": "gamma@h2 (session eeee55)",
+ "from_sid": "eeee5555-6666-7777-8888-999900001111",
+ "from_host": "h2",
+ "sent_epoch": EP
+}
+events:
+  queued     TS  in R2 inbox, waiting for the h3 poller
+verdict: NOT DELIVERED (queued)
+### status short id  [exit 0]
+stdout:
+{
+ "id": "ID1",
+ "to": "s-a",
+ "host": "h1",
+ "status": "delivered",
+ "detail": "msg_id cccc0000-1111 via courier (one haiku call; target has no relay-inbox bridge); not proof it was read",
+ "target": "s-a",
+ "at": "TS",
+ "from": "gamma@h2 (session eeee55)",
+ "from_sid": "eeee5555-6666-7777-8888-999900001111",
+ "from_host": "h2",
+ "sent_epoch": EP
+}
+events:
+  queued     TS  in R2 inbox, waiting for the h1 poller
+  delivered  TS [courier]  msg_id cccc0000-1111 via courier (one haiku call; target has no relay-inbox bridge); not proof it wa
+verdict: DELIVERED, NOT READ after 0 min
+### status unknown  [exit 1]
+stdout:
+nope-0000: no receipt and not queued (unknown id?)
+### reply  [exit 4]
+stdout:
+queued IDX -> eeee5555-6666-7777-8888-999900001111@h2
+check: relay status IDX
+NOT DELIVERED YET: queued, but the target looks offline: h2 (no poller ever). It delivers when the poller returns.
+stderr:
+WARNING: no poller heartbeat from h2 ever -- nothing will deliver this until `relay poll` runs there.
+### reply unknown  [exit 1]
+stderr:
+relay: reply: no message with id nope-0000 (no receipt found); nothing sent
+### dash  [exit 0]
+stdout:
+nothing stuck, all pollers alive
+  h1                   poller alive, checked in 0 min ago
+  host-east            poller alive, checked in 0 min ago
+  URGENT gamma@h2 (session eeee55) -> s-b@h1  read
+  gamma@h2 (session eeee55) -> s-a@h1  delivered by courier, unread 0 min
+  gamma@h2 (session eeee55) -> *@h1  sent to 2 live session(s): s-a, s-b
+  gamma@h2 (session eeee55) -> s-a@h1  delivered by courier, unread 0 min
+  gamma@h2 (session eeee55) -> s-b@h1  delivered, unread 0 min
+  gamma@h2 (session eeee55) -> nobody@h1  waiting 0 min for a session named nobody on h1 (none is running)
+  shell@HOSTNAME -> s-a@host-east  delivered by courier, unread 0 min
+  gamma@h2 (session eeee55) -> s-a@h1  delivered by courier, unread 0 min
+  gamma@h2 (session eeee55) -> s-a@h1  delivered by courier, unread 0 min
+  gamma@h2 (session eeee55) -> s-a@h3  waiting 0 min: no poller on h3 has ever checked in
+  shell@h1 -> eeee5555-6666-7777-8888-999900001111@h2  waiting 0 min: no poller on h2 has ever checked in
+### dash json  [exit 0]
+stdout:
+{
+ "schema": "relay-dash/1",
+ "generated_at": "TS",
+ "generated_epoch": EP,
+ "generated_by": "h1",
+ "store": {
+  "reachable": true,
+  "error": null
+ },
+ "hosts": [
+  {
+   "host": "h1",
+   "heartbeat_age_s": N,
+   "poller_ok": true,
+   "poller": "alive, checked in 0 min ago",
+   "version": 3,
+   "bridges": 1,
+   "escalation": false,
+   "last_outage": null
+  },
+  {
+   "host": "host-east",
+   "heartbeat_age_s": N,
+   "poller_ok": true,
+   "poller": "alive, checked in 0 min ago",
+   "version": 3,
+   "bridges": 1,
+   "escalation": false,
+   "last_outage": null
+  }
+ ],
+ "messages": [
+  {
+   "rid": "ID2",
+   "id": "ID2",
+   "short": "SHORT2",
+   "from": "gamma@h2 (session eeee55)",
+   "to": "s-b",
+   "host": "h1",
+   "target": "s-b",
+   "status": "read",
+   "urgent": true,
+   "stuck": false,
+   "words": "read",
+   "no_reply": false,
+   "stalled": null,
+   "age_min": 0,
+   "fanout_of": null
+  },
+  {
+   "rid": "ID1",
+   "id": "ID1",
+   "short": "SHORT1",
+   "from": "gamma@h2 (session eeee55)",
+   "to": "s-a",
+   "host": "h1",
+   "target": "s-a",
+   "status": "delivered",
+   "urgent": false,
+   "stuck": false,
+   "words": "delivered by courier, unread 0 min",
+   "no_reply": false,
+   "stalled": null,
+   "age_min": 0,
+   "fanout_of": null
+  },
+  {
+   "rid": "ID3",
+   "id": "ID3",
+   "short": "SHORT3",
+   "from": "gamma@h2 (session eeee55)",
+   "to": "*",
+   "host": "h1",
+   "target": null,
+   "status": "fanout",
+   "urgent": false,
+   "stuck": false,
+   "words": "sent to 2 live session(s): s-a, s-b",
+   "no_reply": false,
+   "stalled": null,
+   "age_min": 0,
+   "fanout_of": null
+  },
+  {
+   "rid": "ID3~s-a",
+   "id": "ID3",
+   "short": "SHORT3",
+   "from": "gamma@h2 (session eeee55)",
+   "to": "s-a",
+   "host": "h1",
+   "target": "s-a",
+   "status": "delivered",
+   "urgent": false,
+   "stuck": false,
+   "words": "delivered by courier, unread 0 min",
+   "no_reply": false,
+   "stalled": null,
+   "age_min": 0,
+   "fanout_of": "ID3"
+  },
+  {
+   "rid": "ID3~s-b",
+   "id": "ID3",
+   "short": "SHORT3",
+   "from": "gamma@h2 (session eeee55)",
+   "to": "s-b",
+   "host": "h1",
+   "target": "s-b",
+   "status": "delivered",
+   "urgent": false,
+   "stuck": false,
+   "words": "delivered, unread 0 min",
+   "no_reply": false,
+   "stalled": null,
+   "age_min": 0,
+   "fanout_of": "ID3"
+  },
+  {
+   "rid": "ID4",
+   "id": "ID4",
+   "short": "SHORT4",
+   "from": "gamma@h2 (session eeee55)",
+   "to": "nobody",
+   "host": "h1",
+   "target": null,
+   "status": "no-target",
+   "urgent": false,
+   "stuck": false,
+   "words": "waiting 0 min for a session named nobody on h1 (none is running)",
+   "no_reply": false,
+   "stalled": null,
+   "age_min": 0,
+   "fanout_of": null
+  },
+  {
+   "rid": "ID5",
+   "id": "ID5",
+   "short": "SHORT5",
+   "from": "shell@HOSTNAME",
+   "to": "s-a",
+   "host": "host-east",
+   "target": "s-a",
+   "status": "delivered",
+   "urgent": false,
+   "stuck": false,
+   "words": "delivered by courier, unread 0 min",
+   "no_reply": false,
+   "stalled": null,
+   "age_min": 0,
+   "fanout_of": null
+  },
+  {
+   "rid": "ID6.h1",
+   "id": "ID6",
+   "short": "SHORT6",
+   "from": "gamma@h2 (session eeee55)",
+   "to": "s-a",
+   "host": "h1",
+   "target": "s-a",
+   "status": "delivered",
+   "urgent": false,
+   "stuck": false,
+   "words": "delivered by courier, unread 0 min",
+   "no_reply": false,
+   "stalled": null,
+   "age_min": 0,
+   "fanout_of": null
+  },
+  {
+   "rid": "ID7.h1",
+   "id": "ID7",
+   "short": "SHORT7",
+   "from": "gamma@h2 (session eeee55)",
+   "to": "s-a",
+   "host": "h1",
+   "target": "s-a",
+   "status": "delivered",
+   "urgent": false,
+   "stuck": false,
+   "words": "delivered by courier, unread 0 min",
+   "no_reply": false,
+   "stalled": null,
+   "age_min": 0,
+   "fanout_of": null
+  },
+  {
+   "rid": "ID7.h3",
+   "id": "ID7",
+   "short": "SHORT7",
+   "from": "gamma@h2 (session eeee55)",
+   "to": "s-a",
+   "host": "h3",
+   "target": null,
+   "status": "queued",
+   "urgent": false,
+   "stuck": false,
+   "words": "waiting 0 min: no poller on h3 has ever checked in",
+   "no_reply": false,
+   "stalled": null,
+   "age_min": 0,
+   "fanout_of": null
+  },
+  {
+   "rid": "ID8",
+   "id": "ID8",
+   "short": "SHORT8",
+   "from": "shell@h1",
+   "to": "eeee5555-6666-7777-8888-999900001111",
+   "host": "h2",
+   "target": null,
+   "status": "queued",
+   "urgent": false,
+   "stuck": false,
+   "words": "waiting 0 min: no poller on h2 has ever checked in",
+   "no_reply": false,
+   "stalled": null,
+   "age_min": 0,
+   "fanout_of": null
+  }
+ ],
+ "urgent_open": [],
+ "summary": "nothing stuck, all pollers alive"
+}
+### ack  [exit 1]
+stdout:
+SHORT2: no open urgent message matches (already read, acked, or never urgent)
+### ack none  [exit 1]
+stdout:
+zzzz: no open urgent message matches (already read, acked, or never urgent)
+### poll h1 (urgent resolved)  [exit 0]
+stdout:
+poll: 0 delivered
+### unknown command  [exit 1]
+stderr:
+relay: unknown command: bogus
+### help  [exit 0]
+stdout:
+relay send [--urgent] [--escalate-after MIN] <host|all|h1,h2> <to|*> <text...>
+                                       queue a message; <to> = session name,
+                                       agent name (config `personas`, if exactly one
+                                       live), a sessionId prefix (>= 6 chars), or *
+    relay reply <id> <text...>         answer a message at its sender's exact session (id is in
+                                       the "[relay from ...]" header). Errors, never broadcasts.
+    relay status [id]                  receipts (all recent, or one; a broadcast shows each host)
+    relay dash [--json] [--write]      hosts, pollers, status files, messages in plain words, stuck first
+    relay ack <id>                     stop paging about an urgent message
+    relay check <host> <to> [--timeout S] [--require-bridge]  live round trip: send a canary, wait for READ;
+                                       logs verdict + claude version to <state>/checks.log
+    relay ls [host]                    queued messages and heartbeats
+    relay sessions                     what <to> can resolve to on THIS host
+    relay resolve <to> [--json]        which live session <to> means on THIS host; exit 0 if exactly one,
+                                       3 otherwise (no-target / ambiguous). --json: {"ok","name","sessionId"}
+                                       or {"ok":false,"status","detail","live":[names]}
+    relay poll [--once] [--interval S] receiver loop (single instance per host)
+    relay inbox [--target codex[:label]] [--host H] [--json]   Codex's mailbox on this host (pending mail)
+    relay inbox read <id>              print a Codex mail and mark it read (sender's status shows READ)
+    relay inbox ack <id>               close it (counts as read). Codex runs these; see relaylib/relay_codex.py
+### unreachable store  [exit 3]
+stderr:
+relay: cannot reach store: store dir $TMP/nope does not exist
+### check (no poller: not delivered)  [exit 6]
+stdout:
+queued IDX -> s-a@h9
+check: relay status IDX
+NOT DELIVERED YET: queued, but the target looks offline: h9 (no poller ever). It delivers when the poller returns.
+check: target host looks offline; waiting anyway
+check IDX: NOT_DELIVERED:queued  delivered=- read=- via=-  (s-a@h9)
+events:
+  queued     TS  in R2 inbox, waiting for the h9 poller
+verdict: NOT DELIVERED (queued)
+stderr:
+WARNING: no poller heartbeat from h9 ever -- nothing will deliver this until `relay poll` runs there.
+### inbox ensure no env  [exit 0]
+### inbox ensure  [exit 0]
+stdout:
+would start: run --sid dddd --sock $TMP/b.sock
+### inbox run once  [exit 0]
+### inbox socket received
+{"type": "auth", "token": "tok"}
+{"type": "user", "message": {"role": "user", "content": "[relay from gamma@h2 (session eeee55) via R2, sent TS, id ID2, reply-to h2/eeee5555]\nreply: relay reply ID2 \"<text>\"  (goes to that one session only; never use `*` to answer)\nurgent msg"}}
+### inbox run without args  [exit 2]
+stderr:
+relay-inbox run: --sid and --sock are required
+### inbox status  [exit 0]
+stdout:
+bbbb2222  pid PID  alive  beat TS
+### inbox usage  [exit 2]
+stdout:
+relay-inbox ensure      from a SessionStart or Stop hook (reads the hook JSON on stdin
+                            for session_id). Starts a bridge for this session if none is
+                            alive. Always exits 0 and fast: a hook must never block a turn.
+    relay-inbox run --sid <id> --sock <path>     the bridge loop (started by ensure)
+    relay-inbox status      bridges on this host and whether each is alive
+=== store/relay/broadcast/ID6.json
+{"id": "ID6", "hosts": ["h1"], "to": "s-a", "from": "gamma@h2 (session eeee55)", "urgent": false, "at": "TS"}
+=== store/relay/broadcast/ID7.json
+{"id": "ID7", "hosts": ["h1", "h3"], "to": "s-a", "from": "gamma@h2 (session eeee55)", "urgent": false, "at": "TS"}
+=== store/relay/heartbeat/h1.json
+{"host": "h1", "epoch": EP, "at": "TS", "pid": PID, "version": 3, "bridges": 1, "escalation": false}
+=== store/relay/heartbeat/host-east.json
+{"host": "host-east", "epoch": EP, "at": "TS", "pid": PID, "version": 3, "bridges": 1, "escalation": false}
+=== store/relay/inbox/h1/ID4.json
+{"id": "ID4", "rid": "ID4", "to": "nobody", "host": "h1", "text": "x", "from": "gamma@h2 (session eeee55)", "sent_at": "TS", "sent_epoch": EP, "urgent": false, "from_sid": "eeee5555-6666-7777-8888-999900001111", "from_host": "h2"}
+=== store/relay/inbox/h2/ID8.json
+{"id": "ID8", "rid": "ID8", "to": "eeee5555-6666-7777-8888-999900001111", "host": "h2", "text": "the answer", "from": "shell@h1", "sent_at": "TS", "sent_epoch": EP, "urgent": false}
+=== store/relay/inbox/h3/ID7.json
+{"id": "ID7", "rid": "ID7.h3", "to": "s-a", "host": "h3", "text": "multi", "from": "gamma@h2 (session eeee55)", "sent_at": "TS", "sent_epoch": EP, "urgent": false, "from_sid": "eeee5555-6666-7777-8888-999900001111", "from_host": "h2"}
+=== store/relay/inbox/h9/ID9.json
+{"id": "ID9", "rid": "ID9", "to": "s-a", "host": "h9", "text": "[relay check] canary from relay check. No action needed: reply with the single word ok and carry on.", "from": "shell@h2", "sent_at": "TS", "sent_epoch": EP, "urgent": false}
+=== store/relay/receipts/ID1.json
+{"id": "ID1", "to": "s-a", "host": "h1", "status": "delivered", "detail": "msg_id cccc0000-1111 via courier (one haiku call; target has no relay-inbox bridge); not proof it was read", "target": "s-a", "at": "TS", "events": [{"status": "queued", "at": "TS", "epoch": EP, "detail": "in R2 inbox, waiting for the h1 poller"}, {"status": "delivered", "at": "TS", "epoch": EP, "detail": "msg_id cccc0000-1111 via courier (one haiku call; target has no relay-inbox bridge); not proof it was read", "via": "courier"}], "from": "gamma@h2 (session eeee55)", "from_sid": "eeee5555-6666-7777-8888-999900001111", "from_host": "h2", "sent_epoch": EP}
+=== store/relay/receipts/ID2.json
+{"id": "ID2", "to": "s-b", "host": "h1", "status": "read", "detail": "id seen in the target transcript as a user turn", "target": "s-b", "at": "TS", "events": [{"status": "queued", "at": "TS", "epoch": EP, "detail": "in R2 inbox, waiting for the h1 poller (URGENT)"}, {"status": "delivered", "at": "TS", "epoch": EP, "detail": "inbox write ok via relay-inbox bridge, no model call (socket write ok); not proof it was read", "via": "bridge"}, {"status": "read", "at": "TS", "epoch": EP, "detail": "id seen in the target transcript as a user turn", "by_host": "h1", "transcript_at": "2026-11-04T10:00:00Z"}], "urgent": true, "from": "gamma@h2 (session eeee55)", "escalate_after_min": 5.0, "from_sid": "eeee5555-6666-7777-8888-999900001111", "from_host": "h2", "sent_epoch": EP}
+=== store/relay/receipts/ID3.json
+{"id": "ID3", "to": "*", "host": "h1", "status": "fanout", "detail": "sent to 2 live session(s): s-a, s-b", "target": null, "at": "TS", "events": [{"status": "queued", "at": "TS", "epoch": EP, "detail": "in R2 inbox, waiting for the h1 poller"}, {"status": "fanout", "at": "TS", "epoch": EP, "detail": "sent to 2 live session(s): s-a, s-b"}], "from": "gamma@h2 (session eeee55)", "from_sid": "eeee5555-6666-7777-8888-999900001111", "from_host": "h2", "sent_epoch": EP}
+=== store/relay/receipts/ID3~s-a.json
+{"id": "ID3", "to": "s-a", "host": "h1", "status": "delivered", "detail": "msg_id cccc0000-1111 via courier (one haiku call; target has no relay-inbox bridge); not proof it was read", "target": "s-a", "at": "TS", "events": [{"status": "queued", "at": "TS", "epoch": EP, "detail": "fan-out copy of a `*` broadcast"}, {"status": "delivered", "at": "TS", "epoch": EP, "detail": "msg_id cccc0000-1111 via courier (one haiku call; target has no relay-inbox bridge); not proof it was read", "via": "courier"}], "rid": "ID3~s-a", "from": "gamma@h2 (session eeee55)", "from_sid": "eeee5555-6666-7777-8888-999900001111", "from_host": "h2", "sent_epoch": EP}
+=== store/relay/receipts/ID3~s-b.json
+{"id": "ID3", "to": "s-b", "host": "h1", "status": "delivered", "detail": "inbox write ok via relay-inbox bridge, no model call (socket write ok); not proof it was read", "target": "s-b", "at": "TS", "events": [{"status": "queued", "at": "TS", "epoch": EP, "detail": "fan-out copy of a `*` broadcast"}, {"status": "delivered", "at": "TS", "epoch": EP, "detail": "inbox write ok via relay-inbox bridge, no model call (socket write ok); not proof it was read", "via": "bridge"}], "rid": "ID3~s-b", "from": "gamma@h2 (session eeee55)", "from_sid": "eeee5555-6666-7777-8888-999900001111", "from_host": "h2", "sent_epoch": EP}
+=== store/relay/receipts/ID4.json
+{"id": "ID4", "to": "nobody", "host": "h1", "status": "no-target", "detail": "no live session matches 'nobody' (live: s-a, s-b) (will retry until TTL)", "target": null, "at": "TS", "events": [{"status": "queued", "at": "TS", "epoch": EP, "detail": "in R2 inbox, waiting for the h1 poller"}, {"status": "no-target", "at": "TS", "epoch": EP, "detail": "no live session matches 'nobody' (live: s-a, s-b) (will retry until TTL)"}, {"status": "no-target", "at": "TS", "epoch": EP, "detail": "no live session matches 'nobody' (live: s-a, s-b) (will retry until TTL)"}], "from": "gamma@h2 (session eeee55)", "from_sid": "eeee5555-6666-7777-8888-999900001111", "from_host": "h2", "sent_epoch": EP}
+=== store/relay/receipts/ID5.json
+{"id": "ID5", "to": "s-a", "host": "host-east", "status": "delivered", "detail": "msg_id cccc0000-1111 via courier (one haiku call; target has no relay-inbox bridge); not proof it was read", "target": "s-a", "at": "TS", "events": [{"status": "queued", "at": "TS", "epoch": EP, "detail": "in R2 inbox, waiting for the host-east poller"}, {"status": "delivered", "at": "TS", "epoch": EP, "detail": "msg_id cccc0000-1111 via courier (one haiku call; target has no relay-inbox bridge); not proof it was read", "via": "courier"}], "from": "shell@HOSTNAME", "sent_epoch": EP}
+=== store/relay/receipts/ID6.h1.json
+{"id": "ID6", "to": "s-a", "host": "h1", "status": "delivered", "detail": "msg_id cccc0000-1111 via courier (one haiku call; target has no relay-inbox bridge); not proof it was read", "target": "s-a", "at": "TS", "events": [{"status": "queued", "at": "TS", "epoch": EP, "detail": "in R2 inbox, waiting for the h1 poller"}, {"status": "delivered", "at": "TS", "epoch": EP, "detail": "msg_id cccc0000-1111 via courier (one haiku call; target has no relay-inbox bridge); not proof it was read", "via": "courier"}], "rid": "ID6.h1", "from": "gamma@h2 (session eeee55)", "from_sid": "eeee5555-6666-7777-8888-999900001111", "from_host": "h2", "sent_epoch": EP}
+=== store/relay/receipts/ID7.h1.json
+{"id": "ID7", "to": "s-a", "host": "h1", "status": "delivered", "detail": "msg_id cccc0000-1111 via courier (one haiku call; target has no relay-inbox bridge); not proof it was read", "target": "s-a", "at": "TS", "events": [{"status": "queued", "at": "TS", "epoch": EP, "detail": "in R2 inbox, waiting for the h1 poller"}, {"status": "delivered", "at": "TS", "epoch": EP, "detail": "msg_id cccc0000-1111 via courier (one haiku call; target has no relay-inbox bridge); not proof it was read", "via": "courier"}], "rid": "ID7.h1", "from": "gamma@h2 (session eeee55)", "from_sid": "eeee5555-6666-7777-8888-999900001111", "from_host": "h2", "sent_epoch": EP}
+=== store/relay/receipts/ID7.h3.json
+{"id": "ID7", "to": "s-a", "host": "h3", "status": "queued", "detail": "in R2 inbox, waiting for the h3 poller", "target": null, "at": "TS", "events": [{"status": "queued", "at": "TS", "epoch": EP, "detail": "in R2 inbox, waiting for the h3 poller"}], "rid": "ID7.h3", "from": "gamma@h2 (session eeee55)", "from_sid": "eeee5555-6666-7777-8888-999900001111", "from_host": "h2", "sent_epoch": EP}
+=== store/relay/receipts/ID8.json
+{"id": "ID8", "to": "eeee5555-6666-7777-8888-999900001111", "host": "h2", "status": "queued", "detail": "in R2 inbox, waiting for the h2 poller", "target": null, "at": "TS", "events": [{"status": "queued", "at": "TS", "epoch": EP, "detail": "in R2 inbox, waiting for the h2 poller"}], "from": "shell@h1", "sent_epoch": EP}
+=== store/relay/receipts/ID9.json
+{"id": "ID9", "to": "s-a", "host": "h9", "status": "queued", "detail": "in R2 inbox, waiting for the h9 poller", "target": null, "at": "TS", "events": [{"status": "queued", "at": "TS", "epoch": EP, "detail": "in R2 inbox, waiting for the h9 poller"}], "from": "shell@h2", "sent_epoch": EP}
+=== store/relay/urgent-done/ID2.json
+{"rid": "ID2", "id": "ID2", "host": "h1", "to": "s-b", "from": "gamma@h2 (session eeee55)", "text": "urgent msg", "sent_at": "TS", "sent_epoch": EP, "escalate_after_min": 5.0, "resolved": "read", "resolved_at": "TS"}
+=== state/awaiting.json
+{"ID1": {"sid": "aaaa1111-2222-3333-4444-555566667777", "name": "s-a", "delivered": EP, "offset": 0, "msg": {"id": "ID1", "rid": "ID1", "to": "s-a", "host": "h1", "text": "hello world", "from": "gamma@h2 (session eeee55)", "sent_at": "TS", "sent_epoch": EP, "urgent": false, "from_sid": "eeee5555-6666-7777-8888-999900001111", "from_host": "h2"}}, "ID3~s-a": {"sid": "aaaa1111-2222-3333-4444-555566667777", "name": "s-a", "delivered": EP, "offset": 0, "msg": {"id": "ID3", "rid": "ID3~s-a", "to": "s-a", "host": "h1", "text": "to everyone", "from": "gamma@h2 (session eeee55)", "sent_at": "TS", "sent_epoch": EP, "urgent": false, "from_sid": "eeee5555-6666-7777-8888-999900001111", "from_host": "h2", "fanout_of": "ID3"}}, "ID6.h1": {"sid": "aaaa1111-2222-3333-4444-555566667777", "name": "s-a", "delivered": EP, "offset": 0, "msg": {"id": "ID6", "rid": "ID6.h1", "to": "s-a", "host": "h1", "text": "fan out", "from": "gamma@h2 (session eeee55)", "sent_at": "TS", "sent_epoch": EP, "urgent": false, "from_sid": "eeee5555-6666-7777-8888-999900001111", "from_host": "h2"}}, "ID7.h1": {"sid": "aaaa1111-2222-3333-4444-555566667777", "name": "s-a", "delivered": EP, "offset": 0, "msg": {"id": "ID7", "rid": "ID7.h1", "to": "s-a", "host": "h1", "text": "multi", "from": "gamma@h2 (session eeee55)", "sent_at": "TS", "sent_epoch": EP, "urgent": false, "from_sid": "eeee5555-6666-7777-8888-999900001111", "from_host": "h2"}}, "ID5": {"sid": "aaaa1111-2222-3333-4444-555566667777", "name": "s-a", "delivered": EP, "offset": 0, "msg": {"id": "ID5", "rid": "ID5", "to": "s-a", "host": "host-east", "text": "alias", "from": "shell@HOSTNAME", "sent_at": "TS", "sent_epoch": EP, "urgent": false}}, "ID3~s-b": {"sid": "bbbb2222-3333-4444-5555-666677778888", "name": "s-b", "delivered": EP, "offset": 139, "msg": {"id": "ID3", "rid": "ID3~s-b", "to": "s-b", "host": "h1", "text": "to everyone", "from": "gamma@h2 (session eeee55)", "sent_at": "TS", "sent_epoch": EP, "urgent": false, "from_sid": "eeee5555-6666-7777-8888-999900001111", "from_host": "h2", "fanout_of": "ID3"}}}
+=== state/bridges/bbbb2222-3333-4444-5555-666677778888.json
+{"pid": PID, "sid": "bbbb2222-3333-4444-5555-666677778888", "sock": "$TMP/b.sock", "at": "TS", "epoch": EP}
+=== state/checks.log
+TS	h2	h9	s-a	ID9	NOT_DELIVERED:queued				9.9.9
+=== state/dash-cache.json
+{"relay/receipts/ID2.json": {"id": "ID2", "to": "s-b", "host": "h1", "status": "read", "detail": "id seen in the target transcript as a user turn", "target": "s-b", "at": "TS", "events": [{"status": "queued", "at": "TS", "epoch": EP, "detail": "in R2 inbox, waiting for the h1 poller (URGENT)"}, {"status": "delivered", "at": "TS", "epoch": EP, "detail": "inbox write ok via relay-inbox bridge, no model call (socket write ok); not proof it was read", "via": "bridge"}, {"status": "read", "at": "TS", "epoch": EP, "detail": "id seen in the target transcript as a user turn", "by_host": "h1", "transcript_at": "2026-11-04T10:00:00Z"}], "urgent": true, "from": "gamma@h2 (session eeee55)", "escalate_after_min": 5.0, "from_sid": "eeee5555-6666-7777-8888-999900001111", "from_host": "h2", "sent_epoch": EP}}
+=== state/dash.json
+{"schema": "relay-dash/1", "generated_at": "TS", "generated_epoch": EP, "generated_by": "h1", "store": {"reachable": true, "error": null}, "hosts": [{"host": "h1", "heartbeat_age_s": N, "poller_ok": true, "poller": "alive, checked in 0 min ago", "version": 3, "bridges": 1, "escalation": false, "last_outage": null}, {"host": "host-east", "heartbeat_age_s": N, "poller_ok": true, "poller": "alive, checked in 0 min ago", "version": 3, "bridges": 1, "escalation": false, "last_outage": null}], "messages": [{"rid": "ID2", "id": "ID2", "short": "SHORT2", "from": "gamma@h2 (session eeee55)", "to": "s-b", "host": "h1", "target": "s-b", "status": "read", "urgent": true, "stuck": false, "words": "read", "no_reply": false, "stalled": null, "age_min": 0, "fanout_of": null}, {"rid": "ID1", "id": "ID1", "short": "SHORT1", "from": "gamma@h2 (session eeee55)", "to": "s-a", "host": "h1", "target": "s-a", "status": "delivered", "urgent": false, "stuck": false, "words": "delivered by courier, unread 0 min", "no_reply": false, "stalled": null, "age_min": 0, "fanout_of": null}, {"rid": "ID3", "id": "ID3", "short": "SHORT3", "from": "gamma@h2 (session eeee55)", "to": "*", "host": "h1", "target": null, "status": "fanout", "urgent": false, "stuck": false, "words": "sent to 2 live session(s): s-a, s-b", "no_reply": false, "stalled": null, "age_min": 0, "fanout_of": null}, {"rid": "ID3~s-a", "id": "ID3", "short": "SHORT3", "from": "gamma@h2 (session eeee55)", "to": "s-a", "host": "h1", "target": "s-a", "status": "delivered", "urgent": false, "stuck": false, "words": "delivered by courier, unread 0 min", "no_reply": false, "stalled": null, "age_min": 0, "fanout_of": "ID3"}, {"rid": "ID3~s-b", "id": "ID3", "short": "SHORT3", "from": "gamma@h2 (session eeee55)", "to": "s-b", "host": "h1", "target": "s-b", "status": "delivered", "urgent": false, "stuck": false, "words": "delivered, unread 0 min", "no_reply": false, "stalled": null, "age_min": 0, "fanout_of": "ID3"}, {"rid": "ID4", "id": "ID4", "short": "SHORT4", "from": "gamma@h2 (session eeee55)", "to": "nobody", "host": "h1", "target": null, "status": "no-target", "urgent": false, "stuck": false, "words": "waiting 0 min for a session named nobody on h1 (none is running)", "no_reply": false, "stalled": null, "age_min": 0, "fanout_of": null}, {"rid": "ID5", "id": "ID5", "short": "SHORT5", "from": "shell@HOSTNAME", "to": "s-a", "host": "host-east", "target": "s-a", "status": "delivered", "urgent": false, "stuck": false, "words": "delivered by courier, unread 0 min", "no_reply": false, "stalled": null, "age_min": 0, "fanout_of": null}, {"rid": "ID6.h1", "id": "ID6", "short": "SHORT6", "from": "gamma@h2 (session eeee55)", "to": "s-a", "host": "h1", "target": "s-a", "status": "delivered", "urgent": false, "stuck": false, "words": "delivered by courier, unread 0 min", "no_reply": false, "stalled": null, "age_min": 0, "fanout_of": null}, {"rid": "ID7.h1", "id": "ID7", "short": "SHORT7", "from": "gamma@h2 (session eeee55)", "to": "s-a", "host": "h1", "target": "s-a", "status": "delivered", "urgent": false, "stuck": false, "words": "delivered by courier, unread 0 min", "no_reply": false, "stalled": null, "age_min": 0, "fanout_of": null}, {"rid": "ID7.h3", "id": "ID7", "short": "SHORT7", "from": "gamma@h2 (session eeee55)", "to": "s-a", "host": "h3", "target": null, "status": "queued", "urgent": false, "stuck": false, "words": "waiting 0 min: no poller on h3 has ever checked in", "no_reply": false, "stalled": null, "age_min": 0, "fanout_of": null}, {"rid": "ID8", "id": "ID8", "short": "SHORT8", "from": "shell@h1", "to": "eeee5555-6666-7777-8888-999900001111", "host": "h2", "target": null, "status": "queued", "urgent": false, "stuck": false, "words": "waiting 0 min: no poller on h2 has ever checked in", "no_reply": false, "stalled": null, "age_min": 0, "fanout_of": null}], "urgent_open": [], "summary": "nothing stuck, all pollers alive"}
+=== state/dispatched.json
+{"ID2": EP, "ID1": EP, "ID3": EP, "ID6.h1": EP, "ID7.h1": EP, "ID5": EP}
+=== state/failcheck-settled.json
+["relay/receipts/ID2.json", "relay/receipts/ID3.json", "relay/receipts/ID5.json", "relay/receipts/ID8.json"]
+=== state/fanout.json
+{}
+=== state/first-seen.json
+{"ID1": EP, "ID2": EP, "ID3": EP, "ID4": EP, "ID6.h1": EP, "ID7.h1": EP, "ID5": EP}
+=== state/pending.json
+{}
+=== state/prune.json
+{"last": EP}
+=== state/relay-inbox.log
+ensure: no session id / socket / token in hook env; bridge not started
+run: bridge for sid=bbbb2222 sock=$TMP/b.sock
+ID2 posted socket write ok
+ID3 posted socket write ok
+mmm FAILED ConnectionRefusedError [Errno 61] Connection refused
+=== state/relay.log
+poller start host=h1 pid=PID once=True version=3
+ID1 queued to=s-a target=None in R2 inbox, waiting for the h1 poller
+ID2 queued to=s-b target=None in R2 inbox, waiting for the h1 poller (URGENT)
+ID3 queued to=* target=None in R2 inbox, waiting for the h1 poller
+ID4 queued to=nobody target=None in R2 inbox, waiting for the h1 poller
+ID5 queued to=s-a target=None in R2 inbox, waiting for the host-east poller
+ID6.h1 queued to=s-a target=None in R2 inbox, waiting for the h1 poller
+ID7.h1 queued to=s-a target=None in R2 inbox, waiting for the h1 poller
+ID7.h3 queued to=s-a target=None in R2 inbox, waiting for the h3 poller
+poller start host=h1 pid=PID once=True version=3
+ID1 delivered to=s-a target=s-a msg_id cccc0000-1111 via courier (one haiku call; target has no relay-inbox bridge); not proof it was read
+ID3 fanout to=* target=None sent to 2 live session(s): s-a, s-b
+ID3~s-a queued to=s-a target=None fan-out copy of a `*` broadcast
+ID3~s-a delivered to=s-a target=s-a msg_id cccc0000-1111 via courier (one haiku call; target has no relay-inbox bridge); not proof it was read
+ID3~s-b queued to=s-b target=None fan-out copy of a `*` broadcast
+ID4 no-target to=nobody target=None no live session matches 'nobody' (live: s-a, s-b) (will retry until TTL)
+ID6.h1 delivered to=s-a target=s-a msg_id cccc0000-1111 via courier (one haiku call; target has no relay-inbox bridge); not proof it was read
+ID7.h1 delivered to=s-a target=s-a msg_id cccc0000-1111 via courier (one haiku call; target has no relay-inbox bridge); not proof it was read
+poller start host=h1 pid=PID once=True version=3
+poller start host=host-east pid=PID once=True version=3
+ID5 delivered to=s-a target=s-a msg_id cccc0000-1111 via courier (one haiku call; target has no relay-inbox bridge); not proof it was read
+poller start host=h1 pid=PID once=True version=3
+ID2 delivered to=s-b target=s-b inbox write ok via relay-inbox bridge, no model call (socket write ok); not proof it was read
+ID3~s-b delivered to=s-b target=s-b inbox write ok via relay-inbox bridge, no model call (socket write ok); not proof it was read
+ID4 no-target to=nobody target=None no live session matches 'nobody' (live: s-a, s-b) (will retry until TTL)
+ID2 read to=s-b target=s-b id seen in the target transcript as a user turn
+ID2 urgent resolved: read
+ID8 queued to=eeee5555-6666-7777-8888-999900001111 target=None in R2 inbox, waiting for the h2 poller
+poller start host=h1 pid=PID once=True version=3
+ID9 queued to=s-a target=None in R2 inbox, waiting for the h9 poller
+=== state/seen.json
+{"ID4": "no-target"}
+=== state/spool/bbbb2222-3333-4444-5555-666677778888/done/ID2.json
+{"id": "ID2", "ok": true, "detail": "socket write ok", "at": "TS", "epoch": EP}
+=== state/spool/bbbb2222-3333-4444-5555-666677778888/done/ID3.json
+{"id": "ID3", "ok": true, "detail": "socket write ok", "at": "TS", "epoch": EP}
+=== state/spool/bbbb2222-3333-4444-5555-666677778888/done/bad.json
+{"ok": false, "detail": "unparseable spool file", "at": "TS"}
+=== state/spool/bbbb2222-3333-4444-5555-666677778888/done/mmm.json
+{"id": "mmm", "ok": false, "detail": "ConnectionRefusedError [Errno 61] Connection refused", "at": "TS", "epoch": EP}
+=== courier.log
+s-a
+[relay from gamma@h2 (session eeee55) via R2, sent TS, id ID1, reply-to h2/eeee5555]
+reply: relay reply ID1 "<text>"  (goes to that one session only; never use `*` to answer)
+hello world
+---
+s-a
+[relay from gamma@h2 (session eeee55) via R2, sent TS, id ID3, reply-to h2/eeee5555]
+reply: relay reply ID3 "<text>"  (goes to that one session only; never use `*` to answer)
+to everyone
+---
+s-a
+[relay from gamma@h2 (session eeee55) via R2, sent TS, id ID6, reply-to h2/eeee5555]
+reply: relay reply ID6 "<text>"  (goes to that one session only; never use `*` to answer)
+fan out
+---
+s-a
+[relay from gamma@h2 (session eeee55) via R2, sent TS, id ID7, reply-to h2/eeee5555]
+reply: relay reply ID7 "<text>"  (goes to that one session only; never use `*` to answer)
+multi
+---
+s-a
+[relay from shell@HOSTNAME via R2, sent TS, id ID5]
+reply: none (sender had no session id, so there is no address to answer)
+alias
+---

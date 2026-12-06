@@ -1,0 +1,653 @@
+#!/usr/bin/env python3
+"""relay -- message a live Claude Code session on another machine, without Remote Control.
+
+WHY THIS EXISTS
+Remote Control drops, and a session on a machine nobody is sitting at then has no way in. relay
+needs only outbound https from both ends (a private S3-compatible bucket, through bin/fileshare), so
+it works where peer-to-peer tools do not.
+
+HOW IT WORKS
+    sender (any machine with bucket creds)      receiver (poller on the target host)
+    relay send <host> <to> "text"   --R2-->    relay poll
+      writes relay/inbox/<host>/<id>.json         lists its inbox every 30 s
+                                                  resolves <to> to ONE live session
+                                                  in ~/.claude/sessions/*.json
+                                                  delivers it (bridge, or headless courier)
+                                                  writes relay/receipts/<id>.json
+                                                  deletes the inbox copy
+
+NO MODEL CALL WHEN THE TARGET RUNS A BRIDGE, AND READ RECEIPTS
+    poll resolves <to> -> sessionId; if that session runs a live `relay-inbox` bridge (started by its
+    own SessionStart/Stop hook, holding its OWN messaging token), the poller writes
+    <state>/spool/<sid>/<id>.json and the bridge posts it into the inbox with session_inbox.post().
+    Zero model calls. Without a bridge the headless courier below is used, marked via=courier, unless
+    RELAY_COURIER_FALLBACK=0 (then: no-bridge, wait).
+    Receipts are event lists: queued -> delivered -> read (or no-target / no-bridge / failed / expired /
+    unread). READ = the message id appears in the target's transcript as a consumed, non-sidechain user
+    turn; the poller checks each pass. `relay status <id>` prints the timeline and never shows
+    delivered-but-unread as success.
+    Extra env: RELAY_COURIER_FALLBACK (default 1), RELAY_READ_WINDOW (s, default 86400),
+    RELAY_BRIDGE_TIMEOUT (s, default 300), RELAY_PROJECTS_DIR (default $CLAUDE_CONFIG_DIR/projects, else ~/.claude/projects).
+
+WHY A HEADLESS SendMessage AND NOT A RAW PIPE WRITE (the no-bridge fallback)
+A session's inbox pipe takes writes only from a process holding that session's own messaging token,
+and a poller is a different process. The per-session ~/.claude/sessions/*.key files hold peer
+credentials in a format we do not own, so handling them would be fragile and would mean touching
+credentials. A headless `claude -p` call gets the CLI's own peer auth for free, at one small haiku call
+per message on the subscription.
+
+WHAT THE RECEIVER SEES
+A cross-session message, prefixed "[relay from <sender> ...]". Sessions treat those as a teammate's
+request, never as the operator's approval, so the relay cannot launder permissions: anything gated
+still needs the operator typing in that session.
+
+SILENCE IS NOT A RESULT
+- Every message gets a receipt: delivered | no-target | ambiguous | failed | expired. `relay status <id>`
+  reads it. No receipt = the poller has not run.
+- The poller writes relay/heartbeat/<host>.json every 5 min. `relay send` warns when the target host's
+  heartbeat is missing or older than 10 min, so a dead poller is not mistaken for a slow one.
+- "Could not reach the store" exits 3 and says so; it never looks like an empty inbox.
+
+BROADCAST, URGENT, VISIBLE
+    <host> may be `all` (every host that has a poller heartbeat) or a comma list; one id, one receipt per
+    host (<id>.<host>). <to> may be `*`: every live named session on that host, one sub-receipt each
+    (<rid>~<name>). --urgent jumps the receiving queue and writes relay/urgent/<rid>.json; EVERY poller
+    checks those, so a message to a dead host still pages the operator from a live one, through the
+    page ladder (config `escalation.rungs`, else <state>/escalate.json; no ladder = no channel, and the
+    heartbeat and `relay dash` say so). `relay dash [--json]` is the one-glance status; the poller writes it
+    to <state>/dash.json.
+
+SIGNED SENDERS: a message is signed agent/session-name@host (session xxxxxx), so the receiver can tell
+    which of several same-agent sessions sent it; `from_sid` is on the receipt too.
+
+REPLY WITHOUT GUESSING
+    every delivered header carries `reply-to <host>/<sid8>` and a `reply: relay reply <id> "<text>"` line
+    (bridge and courier share relay_text). `relay reply` reads from_host/from_sid off the message's receipt
+    and sends to that full sessionId. Unknown id, or no sender session id: error, nothing sent. (A reply
+    addressed to a name that was not a session once went out as `*` to five sessions.)
+
+THE SENDER IS TOLD WHEN A SEND FAILS
+    send time: if the target host has no poller heartbeat, or one older than 10 min, `relay send` still
+    queues (it delivers when the host returns) but prints "NOT DELIVERED YET" on stdout and exits 4, so a
+    caller cannot read "queued" as success. Later: any live poller scans receipts for messages that ended
+    failed / expired / unread / no-target / no-bridge (>30 min), or that sat queued >30 min behind a dead
+    host, and sends the original sender's session a "[relay delivery failure]" notice through the relay
+    itself (sender recorded as from_sid/from_host from CLAUDE_CODE_SESSION_ID). One notice per message
+    (receipt.notified). A sender with no session id gets none (no addressee).
+    RELAY_NOTIFY_AFTER (s, default 1800) is how long a queued/waiting message may sit first.
+
+CODEX: `relay send <host> codex[:label] "text"` queues for Codex (receipt queued-for-codex, no no-target
+    notices; the poller moves it to <RELAY_CODEX_DIR>/inbox). Codex shells (CODEX_* env) sign as
+    codex@<host> and, with no network (workspace-write sandbox), spool sends/receipts to <dir>/outbox for the
+    poller to upload. Env: RELAY_CODEX_DIR (default ~/relay-codex), RELAY_CODEX_LABEL, RELAY_SPOOL_ONLY=1.
+
+USAGE
+    relay send [--urgent] [--escalate-after MIN] <host|all|h1,h2> <to|*> <text...>
+                                       queue a message; <to> = session name,
+                                       agent name (config `personas`, if exactly one
+                                       live), a sessionId prefix (>= 6 chars), or *
+    relay reply <id> <text...>         answer a message at its sender's exact session (id is in
+                                       the "[relay from ...]" header). Errors, never broadcasts.
+    relay status [id]                  receipts (all recent, or one; a broadcast shows each host)
+    relay dash [--json] [--write]      hosts, pollers, status files, messages in plain words, stuck first
+    relay ack <id>                     stop paging about an urgent message
+    relay check <host> <to> [--timeout S] [--require-bridge]  live round trip: send a canary, wait for READ;
+                                       logs verdict + claude version to <state>/checks.log
+    relay ls [host]                    queued messages and heartbeats
+    relay sessions                     what <to> can resolve to on THIS host
+    relay resolve <to> [--json]        which live session <to> means on THIS host; exit 0 if exactly one,
+                                       3 otherwise (no-target / ambiguous). --json: {"ok","name","sessionId"}
+                                       or {"ok":false,"status","detail","live":[names]}
+    relay poll [--once] [--interval S] receiver loop (single instance per host)
+    relay inbox [--target codex[:label]] [--host H] [--json]   Codex's mailbox on this host (pending mail)
+    relay inbox read <id>              print a Codex mail and mark it read (sender's status shows READ)
+    relay inbox ack <id>               close it (counts as read). Codex runs these; see relaylib/relay_codex.py
+
+ENV (tests and overrides)
+    RELAY_STORE         dir:/path  -> local directory backend instead of R2
+    RELAY_SESSIONS_DIR  default $CLAUDE_CONFIG_DIR/sessions, else ~/.claude/sessions
+    RELAY_DELIVER_CMD   replace the headless claude call (tests); gets the
+                        target name and text as argv, must print "success":true
+    RELAY_ASSUME_ALIVE  1 -> skip the pid check (tests only)
+    RELAY_HOST          override this machine's host name
+    RELAY_SENDER_NAME   the agent name a message is signed with, default "shell"
+    RELAY_FALLBACK_AFTER seconds before an undeliverable message is re-routed (same persona) or handed to
+                        config undeliverable_cmd, default 300; RELAY_FALLBACK_RETRY_S between retries, default 300
+    RELAY_TTL           seconds a message may wait for a target, default 86400
+    RELAY_STATE_DIR     default ~/.claude/relay
+    RELAY_CONFIG        JSON config file (personas, host_aliases, ticks, status_files, escalation; schema in
+                        relaylib/config.py). Default ~/.config/relay/config.json; none = plain defaults
+    RELAY_FILESHARE     path of bin/fileshare (default: next to this script); FILESHARE_ENV names its env file
+    RELAY_ESCALATE_CONFIG  default <state>/escalate.json (the page ladder; see escalation_rungs)
+    RELAY_ESCALATE_AFTER_MIN  default 15 (per message: --escalate-after)
+    RELAY_TICK_EVERY_<NAME>  seconds between runs of the config tick called <NAME>; 0 = never
+"""
+import json
+import os
+import re
+import subprocess
+import sys
+import time
+import uuid
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from relaylib import config, relay_attest, relay_codex  # noqa: E402
+from relaylib.clock import id_stamp, now_iso_local_offset as now_iso  # noqa: E402
+from relaylib.relay_dash import TERMINAL, build_dash, no_reply_min, stalled_reason, write_dash  # noqa: E402
+from relaylib.relay_poll import (NOTIFY_AFTER, cmd_poll, live_sessions, relay_text, resolve,  # noqa: E402,F401
+                                unnamed_count, unnamed_note, write_receipt)
+from relaylib.relay_transport import (ESCALATE_AFTER_MIN, HEARTBEAT_STALE, STATE_DIR, Unreachable, age_min,  # noqa: E402
+                                     canon_host, host_name, state_json, store)
+
+
+def known_hosts(st):
+    """Every host that has ever written a poller heartbeat (what `all` fans out to)."""
+    return sorted({k.rsplit("/", 1)[-1][:-5] for k in st.ls("relay/heartbeat/")})
+
+
+def heartbeat_warning(st, host):
+    """Warn (stderr) when the host's poller is missing or stale; returns the 'offline' notes."""
+    hb = st.get(f"relay/heartbeat/{host}.json")
+    if not hb:
+        print(f"WARNING: no poller heartbeat from {host} ever -- nothing will deliver this "
+              f"until `relay poll` runs there.", file=sys.stderr)
+        return [f"{host} (no poller ever)"]
+    age = time.time() - json.loads(hb).get("epoch", 0)
+    if age > HEARTBEAT_STALE:
+        print(f"WARNING: {host} poller last seen {int(age // 60)} min ago -- it may be down.",
+              file=sys.stderr)
+        return [f"{host} (poller last seen {int(age // 60)} min ago)"]
+    return []
+
+
+def cmd_send(args):
+    urgent = "--urgent" in args
+    after = ESCALATE_AFTER_MIN
+    if "--escalate-after" in args:
+        i = args.index("--escalate-after")
+        try:
+            after = float(args[i + 1])
+        except (IndexError, ValueError):
+            die("--escalate-after needs minutes", 2)
+        args = args[:i] + args[i + 2:]
+    args = [a for a in args if a != "--urgent"]
+    if args and (args[0] == "--attest" or args[0].startswith("--attest=")):
+        die("--attest is not a flag: the envelope's attest comes only from config attest_cmd", 2)
+    if len(args) < 3:
+        die("usage: relay send [--urgent] [--escalate-after MIN] <host|all|h1,h2> <to|*> <text...>", 2)
+    spec, to, text = args[0], args[1], " ".join(args[2:])
+    st = store()
+    if spec.lower() == "all":
+        hosts = known_hosts(st)
+        if not hosts:
+            die("`all`: no host has ever sent a poller heartbeat, so there is nowhere to fan out to", 1)
+    else:
+        hosts = []
+        for h in spec.split(","):
+            h = canon_host(h.strip())
+            if h and h not in hosts:
+                hosts.append(h)
+    mid = id_stamp() + "-" + uuid.uuid4().hex[:6]
+    bcast = spec.lower() == "all" or len(hosts) > 1
+    from_sid = os.environ.get("CLAUDE_CODE_SESSION_ID") or ""
+    codex = relay_codex.in_codex()
+    # sign with the session NAME and id, not just the agent: agent@host matched two same-agent
+    # sessions on one host and the recipient could not prove which one had sent.
+    sname = next((x.get("name") for x in live_sessions() if from_sid and x.get("sessionId") == from_sid), "")
+    sender = (f"{os.environ.get('RELAY_SENDER_NAME') or 'shell'}"
+              + (f"/{sname}" if sname else "") + f"@{host_name()}"
+              + (f" (session {from_sid[:6]})" if from_sid else ""))
+    if codex:       # codex@<host>; from_sid = codex[:label] so `relay reply` lands in the Codex mailbox
+        from_sid, sender = relay_codex.identity(), f"codex@{host_name()}"
+    attest = None if codex else relay_attest.collect()    # config attest_cmd only; never from the caller
+    msgs = []
+    for host in hosts:
+        rid = f"{mid}.{host}" if bcast else mid
+        msg = {"id": mid, "rid": rid, "to": to, "host": host, "text": text, "from": sender,
+               "sent_at": now_iso(), "sent_epoch": time.time(), "urgent": urgent}
+        if from_sid:
+            msg["from_sid"], msg["from_host"] = from_sid, host_name()
+        if urgent:
+            msg["escalate_after_min"] = after
+        if attest:    # signed per destination: the signature binds the message id, "to" and the target host
+            msg["attest"] = relay_attest.sign(attest, mid, to, host)
+        msgs.append(msg)
+    bcast_rec = ({"id": mid, "hosts": hosts, "to": to, "from": sender, "urgent": urgent, "at": now_iso()}
+                 if bcast else None)
+    global LAST_MID
+    LAST_MID = mid
+    if codex and relay_codex.spool_only():
+        # sandbox without network (Codex workspace-write): a local write the poller uploads
+        relay_codex.outbox_put({"kind": "send", "bcast": bcast_rec, "msgs": msgs})
+        for m in msgs:
+            print(f"spooled {mid} -> {to}@{m['host']}" + (" URGENT" if urgent else "")
+                  + " (no network from this sandbox; the poller on this machine uploads it)")
+        print(f"check: relay status {mid}")
+        return 0
+    offline = []
+    try:
+        if bcast_rec:
+            st.put(f"relay/broadcast/{mid}.json", json.dumps(bcast_rec))
+        for msg in msgs:
+            host = msg["host"]
+            relay_codex.queue_one(st, msg)
+            print(f"queued {mid} -> {to}@{host}" + (" URGENT" if urgent else ""))
+            offline += heartbeat_warning(st, host)
+    except Unreachable:
+        if not codex:
+            raise
+        relay_codex.outbox_put({"kind": "send", "bcast": bcast_rec, "msgs": msgs})
+        print(f"spooled {mid} -> {to} (R2 unreachable from here; the poller on this machine uploads it)")
+        print(f"check: relay status {mid}")
+        return 0
+    if urgent:
+        pagers = [h for h in known_hosts(st) if (json.loads(st.get(f"relay/heartbeat/{h}.json") or "{}")
+                                                .get("escalation"))]
+        print(f"urgent: {config.who()} is paged if this is not read within {after:g} min "
+              + (f"(escalation channel on: {', '.join(pagers)})" if pagers else
+                 "-- WARNING: no poller reports an escalation channel, so nobody will be paged; "
+                 "`relay dash` will show it red"))
+    print(f"check: relay status {mid}")
+    if offline:
+        print("NOT DELIVERED YET: queued, but the target looks offline: " + "; ".join(offline)
+              + ". It delivers when the poller returns"
+              + ("; you get a [relay delivery failure] notice if it fails or sits > "
+                 f"{int(NOTIFY_AFTER // 60)} min." if from_sid else "."), file=sys.stdout)
+        return 4
+
+
+def cmd_reply(args):
+    """relay reply <id> <text...>: answer a relay message at its sender's exact session
+    (from_host + full from_sid, read from the message's receipt). If the lookup fails or
+    is ambiguous this errors out. It never falls back to a name, a persona or `*`."""
+    if len(args) < 2 or not args[0].strip():
+        die('usage: relay reply <id> <text...>', 2)
+    mid, text = args[0].strip(), " ".join(args[1:])
+    # Codex: the mailbox copy carries the sender's address, so no R2 lookup (works in a sandbox)
+    local = (relay_codex._find(mid) or relay_codex._find(mid, folder="done")) if relay_codex.in_codex() else []
+    if len(local) == 1 and local[0][1].get("from_host") and local[0][1].get("from_sid"):
+        return reply_send(local[0][1]["from_host"], local[0][1]["from_sid"], text)
+    st = store()
+    hits = []
+    for k in st.ls("relay/receipts/"):
+        if not k.endswith(".json"):
+            continue
+        base = k.rsplit("/", 1)[-1][:-5]
+        if base == mid or base.startswith(mid + ".") or base.startswith(mid + "~"):
+            hits.append(k)
+    if not hits:
+        die(f"reply: no message with id {mid} (no receipt found); nothing sent", 1)
+    addrs = set()
+    for k in hits:
+        try:
+            r = json.loads(st.get(k) or "{}")
+        except Exception:
+            r = {}
+        addrs.add((r.get("from_host") or "", r.get("from_sid") or ""))
+    if len(addrs) != 1:
+        die(f"reply: message {mid} has no single sender address ({len(addrs)} found); nothing sent", 1)
+    host, sid = next(iter(addrs))
+    if not host or not sid:
+        die(f"reply: message {mid} was sent without a session id, so there is nowhere to reply; nothing sent", 1)
+    return reply_send(host, sid, text)
+
+
+_REPLY_HOST = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,62}")
+_REPLY_SID = re.compile(r"[0-9a-fA-F-]{6,64}|codex(:[A-Za-z0-9._-]{1,40})?")
+
+
+def reply_target(host, sid):
+    """The single-recipient check for `relay reply`: exactly one host and exactly one session id. The address
+    comes from a bucket receipt or a received envelope, so it is untrusted: a wildcard, a list, a comma host
+    list, `all`, a bare persona or session name, or anything with whitespace is refused. Returns (host, sid)
+    or raises ValueError."""
+    if not isinstance(host, str) or not isinstance(sid, str):
+        raise ValueError("reply address is not a host and a session id")
+    if (not _REPLY_HOST.fullmatch(host) or host.lower() == "all"):
+        raise ValueError(f"reply host {host[:40]!r} is not exactly one host")
+    if not _REPLY_SID.fullmatch(sid) or sid.lower() in {p.lower() for p in config.personas()}:
+        raise ValueError(f"reply target {sid[:40]!r} is not exactly one session id")
+    return canon_host(host), sid
+
+
+def reply_send(host, sid, text):
+    try:
+        host, sid = reply_target(host, sid)
+    except ValueError as e:
+        die(f"reply: {e}; nothing sent", 1)
+    return cmd_send([host, sid, text])
+
+
+def spooled_status(mid):
+    """A sandboxed Codex cannot read R2: say what is known locally about an id it spooled."""
+    hits = {k: v for k, v in relay_codex.outbox_ids().items() if k and (k == mid or k.endswith("-" + mid))}
+    for k, (kind, m) in hits.items():
+        print(f"{k}: SPOOLED, not uploaded yet ({kind} to {m.get('to')}@{m.get('host')}); the poller on this "
+              f"machine uploads it within a minute. Real receipts need the network: run `relay status {k}` "
+              f"from a shell that has it.")
+    return 0 if hits else None
+
+
+def cmd_status(args):
+    if args and relay_codex.in_codex() and relay_codex.spool_only():
+        if spooled_status(args[0]) is not None:
+            return 0
+        print(f"{args[0]}: not waiting in the local outbox (already uploaded, or never sent from here), and "
+              "receipts cannot be read from a no-network sandbox. Run `relay status` from a shell with "
+              "network, or ask the operator.")
+        return 3
+    st = store()
+    if args:
+        mid = args[0]
+        r = st.get(f"relay/receipts/{mid}.json")
+        if r is None:
+            # broadcast (<id>.<host>.json, <id>.<host>~<name>.json) or a short id: the 6-hex
+            # suffix people quote from `queued ...` lines
+            allk = st.ls("relay/receipts/")
+            full = [k for k in allk if k.rsplit("/", 1)[-1].startswith(mid + ".")
+                    or k.rsplit("/", 1)[-1].startswith(mid + "~")]
+            if not full and "-" not in mid:
+                stem = {k.rsplit("/", 1)[-1].split(".")[0].split("~")[0] for k in allk
+                        if k.rsplit("/", 1)[-1].split(".")[0].split("~")[0].endswith("-" + mid)}
+                if len(stem) == 1:
+                    mid = stem.pop()
+                    r = st.get(f"relay/receipts/{mid}.json")
+                    full = [k for k in allk if k.rsplit("/", 1)[-1].startswith(mid + ".")
+                            or k.rsplit("/", 1)[-1].startswith(mid + "~")]
+            if r is None and full:
+                for k in full:
+                    rec = json.loads(st.get(k) or "{}")
+                    events = rec.pop("events", [])
+                    print(f"--- {k.rsplit('/', 1)[-1][:-5]}")
+                    print(json.dumps(rec, indent=1))
+                    print(timeline(rec, events))
+                return 0
+        if r is None:
+            queued = [k for k in st.ls("relay/inbox/")
+                      if k.endswith(f"/{mid}.json") or k.endswith(f"-{mid}.json")]
+            print(f"{mid}: " + ("queued, no receipt yet" if queued
+                                    else "no receipt and not queued (unknown id?)"))
+            return 1
+        rec = json.loads(r)
+        events = rec.pop("events", [])
+        print(json.dumps(rec, indent=1))
+        later = [json.loads(st.get(k) or "{}") for k in st.ls("relay/receipts/")[-60:]
+                 if k.rsplit("/", 1)[-1] > f"{mid}.json"]
+        print(timeline(rec, events, later))
+        return 0
+    keys = st.ls("relay/receipts/")[-20:]
+    if not keys:
+        print("(no receipts -- store reached)")
+    recs = [json.loads(st.get(k) or "{}") for k in keys]
+    for k, r in zip(keys, recs):
+        flag = ""
+        nr = no_reply_min(r, recs, time.time())
+        if nr is not None:
+            flag = f" READ, NO REPLY {nr}m"
+        sr = stalled_reason(r, recs, time.time())
+        if sr:
+            flag = f" STALLED ({sr})"
+        if r.get("status") == "delivered":
+            d = next((e for e in r.get("events", []) if e.get("status") == "delivered"), {})
+            # a v1 receipt has no events, so the old default (time.time() evaluated
+            # after the minuend) gave a tiny negative age that floored to "-1m". v1 receipts
+            # never had read tracking; say that instead of inventing an age.
+            flag = (f" NOT READ {age_min(d['epoch'])}m" if "epoch" in d
+                    else " (v1 receipt: read not tracked)")
+        print(f"{r.get('id')}  {r.get('status') or 'unknown':10}{flag} {r.get('to')}@{r.get('host')}  "
+              f"{r.get('at')}  {r.get('detail', '')[:80]}")
+    return 0
+
+
+def timeline(rec, events, others=()):
+    """Every event with its time, then a verdict. Delivered-but-unread is never shown as success."""
+    out = ["events:"]
+    for e in events:
+        extra = f" (transcript {e['transcript_at']})" if e.get("transcript_at") else ""
+        via = f" [{e['via']}]" if e.get("via") else ""
+        out.append(f"  {e.get('status', '?'):10} {e.get('at', '?')}{via}{extra}  {e.get('detail', '')[:100]}")
+    st = [e.get("status") for e in events]
+    if "read" in st:
+        nr = no_reply_min({**rec, "events": events}, others, time.time())
+        out.append("verdict: READ" if nr is None else f"verdict: READ, NO REPLY after {nr} min (read is a fact; nothing came back)")
+        sr = stalled_reason({**rec, "events": events}, others, time.time())
+        if sr:
+            out[-1] = f"verdict: STALLED, read but not progressing: {sr} (read is a fact; the work is not happening)"
+    elif "delivered" in st:
+        d = next(e for e in events if e.get("status") == "delivered")
+        mins = age_min(d["epoch"]) if "epoch" in d else 0
+        out.append(f"verdict: DELIVERED, NOT READ after {mins} min" + (" (gave up watching)" if "unread" in st else ""))
+    elif st and st[-1] == "queued-for-codex":
+        out.append("verdict: WAITING FOR CODEX (in its mailbox; not read yet)")
+    elif events:
+        out.append(f"verdict: NOT DELIVERED ({st[-1]})")
+    else:
+        out.append("verdict: v1 receipt (no event history)")
+    return "\n".join(out)
+
+
+def cmd_ls(args):
+    st = store()
+    pre = f"relay/inbox/{canon_host(args[0])}/" if args else "relay/inbox/"
+    q = st.ls(pre)
+    print("\n".join(q) if q else "(no queued messages -- store reached)")
+    note = unnamed_note()
+    if note:
+        print(note)
+    for k in st.ls("relay/heartbeat/"):
+        hb = json.loads(st.get(k) or "{}")
+        print(f"heartbeat {hb.get('host')}: {age_min(hb.get('epoch', 0))} min ago")
+
+
+def cmd_sessions(_):
+    ss = live_sessions()
+    if not ss:
+        print("(no live named sessions on this host)")
+    for s in ss:
+        print(f"{s['name']:28} {s.get('agent') or '-':8} {s['sessionId'][:8]}  {s.get('status', '?')}")
+    note = unnamed_note()
+    if note:
+        print(note)
+
+
+def cmd_resolve(args):
+    rest = [x for x in args if x != "--json"]
+    if len(rest) != 1:
+        die("usage: relay resolve <to> [--json]", 2)
+    ss = live_sessions()
+    s, err = resolve(rest[0], ss)
+    if s:
+        out = {"ok": True, "name": s["name"], "sessionId": s["sessionId"]}
+    else:
+        out = {"ok": False, "status": err[0], "detail": err[1], "live": sorted(x["name"] for x in ss),
+               "unnamed_skipped": unnamed_count()}
+    if "--json" in args:
+        print(json.dumps(out))
+    elif s:
+        print(f"{s['name']} {s['sessionId']}")
+    else:
+        print(f"{out['status']}: {out['detail']}")
+        if out["unnamed_skipped"]:
+            print(unnamed_note())
+    return 0 if s else 3
+
+
+def cmd_ack(args):
+    """The operator (or a session on their behalf, when they say so) stops the page ladder for a message."""
+    if not args:
+        die("usage: relay ack <id|short-id>", 2)
+    st = store()
+    q = args[0]
+    # exact id, or a unique prefix of >= 6 chars, or the exact 6+ char short id (the hex tail of the id).
+    # Never a substring: "ack 1" must not ack every marker whose id contains a 1.
+    def _hit(name):
+        return name == q or (len(q) >= 6 and (name.startswith(q) or name.split(".")[0].rsplit("-", 1)[-1] == q))
+    hits = [k for k in st.ls("relay/urgent/") if k.endswith(".json") and _hit(k.rsplit("/", 1)[-1][:-5])]
+    if len(hits) > 1:
+        print(f"{q}: matches {len(hits)} open urgent messages; use the full id", file=sys.stderr)
+        return 2
+    if not hits:
+        print(f"{q}: no open urgent message matches (already read, acked, or never urgent)")
+        return 1
+    for k in hits:
+        m = json.loads(st.get(k) or "{}")
+        m["acked"] = now_iso()
+        st.put(k, json.dumps(m))
+        print(f"acked {m.get('rid')}: no further pages; the next poller pass closes it")
+    return 0
+
+
+# ---------------------------------------------------------------- visibility (v3)
+
+
+def cmd_dash(args):
+    """`relay dash` one screen; `--json` the pane's document; `--write` also refresh
+    ~/.claude/relay/dash.json (what the poller does every DASH_EVERY seconds)."""
+    try:
+        st = store()
+    except Unreachable as e:
+        doc = {"schema": "relay-dash/1", "generated_at": now_iso(), "generated_epoch": time.time(),
+               "generated_by": host_name(), "store": {"reachable": False, "error": str(e)[:200]},
+               "hosts": [], "messages": [], "urgent_open": [],
+               "summary": "cannot reach the relay store from " + host_name() + ": nothing below is current"}
+        print(json.dumps(doc, indent=1) if "--json" in args else doc["summary"])
+        return 3
+    doc = write_dash(st) if "--write" in args else build_dash(st, state_json("dash-cache.json", {}))
+    if "--json" in args:
+        print(json.dumps(doc, indent=1))
+        return 0 if doc["store"]["reachable"] else 3
+    print(doc["summary"])
+    for h in doc["hosts"]:
+        words = "".join(f"; {h[k]}" for k in sorted(h) if k.endswith("_words"))
+        print(f"  {h['host']:20} poller {h['poller']}{words}"
+              + (f"; pages {config.who()}" if h["escalation"] else ""))
+    for m in doc["messages"][:20]:
+        flag = "STALLED " if m.get("stalled") else "STUCK " if m["stuck"] else ("URGENT " if m["urgent"] else ("NO-REPLY " if m["no_reply"] else ""))
+        print(f"  {flag}{m['from'] or '?'} -> {m['to']}@{m['host']}  {m['words']}")
+    for u in doc["urgent_open"]:
+        print(f"  URGENT open {u['rid']} {u['age_min']} min: {u['paging']}")
+    return 0 if doc["store"]["reachable"] else 3
+
+
+
+LAST_MID = None
+CHECK_LOG = os.path.join(STATE_DIR, "checks.log")
+
+
+def _claude_version():
+    if os.environ.get("RELAY_CLAUDE_VERSION"):
+        return os.environ["RELAY_CLAUDE_VERSION"]
+    try:
+        out = subprocess.run(["claude", "--version"], capture_output=True, text=True, timeout=20).stdout
+        return (out.strip().split() or ["?"])[0]
+    except Exception:
+        return "?"
+
+
+def cmd_check(args):
+    """relay check <host> <to> [--timeout S] [--interval S]: live round trip. Sends a canary
+    through the real store and poller, then waits for the target's receipt to reach READ.
+    Exit 0 READ, 5 delivered but not read by the timeout, 6 never delivered, 3 store unreachable.
+    --require-bridge: exit 7 if it was delivered by anything but the zero-model relay-inbox bridge (7 wins over 0 and 5).
+    One TSV line per run goes to <state>/checks.log with the claude version, so a Claude Code
+    update that breaks delivery shows up as the first non-READ line after a version change."""
+    timeout, interval = 900.0, 10.0
+    require_bridge = "--require-bridge" in args
+    args = [a for a in args if a != "--require-bridge"]
+    for flag in ("--timeout", "--interval"):
+        if flag in args:
+            i = args.index(flag)
+            try:
+                v = float(args[i + 1])
+            except (IndexError, ValueError):
+                die(f"{flag} needs seconds", 2)
+            args = args[:i] + args[i + 2:]
+            if flag == "--timeout":
+                timeout = v
+            else:
+                interval = v
+    if len(args) != 2 or args[0].lower() == "all" or "," in args[0] or args[1] == "*":
+        die("usage: relay check <host> <to> [--timeout S] [--interval S] [--require-bridge]  (one host, one target)", 2)
+    host, to = canon_host(args[0]), args[1]
+    text = ("[relay check] canary from relay check. No action needed: reply with the single "
+            "word ok and carry on.")
+    rc = cmd_send([host, to, text])
+    mid = LAST_MID
+    if not mid:
+        die("check: send did not queue a message", 6)
+    if rc == 4:
+        print("check: target host looks offline; waiting anyway")
+    st = store()
+    start, rec = time.time(), {}
+    while True:
+        try:
+            rec = json.loads(st.get(f"relay/receipts/{mid}.json") or "{}")
+        except Unreachable:
+            raise
+        except Exception:
+            rec = {}
+        stats = [e.get("status") for e in rec.get("events", [])]
+        if any(s in TERMINAL for s in stats):
+            break
+        if require_bridge and any(e.get("status") == "delivered" and e.get("via") != "bridge"
+                                  for e in rec.get("events", [])):
+            break                    # delivered the wrong way: no point waiting for a read
+        if time.time() - start > timeout:
+            break
+        time.sleep(interval)
+    events = rec.get("events", [])
+    sent = rec.get("sent_epoch") or start
+
+    def at(s):
+        e = next((e for e in events if e.get("status") == s and "epoch" in e), None)
+        return round(e["epoch"] - sent, 1) if e else None
+    d, r = at("delivered"), at("read")
+    verdict = "READ" if r is not None else ("DELIVERED_NOT_READ" if d is not None else
+                                            "NOT_DELIVERED:" + (events[-1].get("status") if events else "none"))
+    via = next((e.get("via") for e in events if e.get("status") == "delivered"), "") or ""
+    line = "\t".join([now_iso(), host_name(), host, to, mid, verdict,
+                      "" if d is None else str(d), "" if r is None else str(r), via, _claude_version()])
+    try:
+        os.makedirs(STATE_DIR, exist_ok=True)
+        with open(CHECK_LOG, "a", encoding="utf-8") as fh:
+            fh.write(line + "\n")
+    except Exception as e:
+        print(f"check: could not write {CHECK_LOG}: {e}", file=sys.stderr)
+    fmt = lambda x: "-" if x is None else f"{x}s"
+    print(f"check {mid}: {verdict}  delivered={fmt(d)} read={fmt(r)} via={via or '-'}  ({to}@{host})")
+    print(timeline(dict(rec), events))
+    if require_bridge and d is not None and via != "bridge":
+        print(f"check: --require-bridge: delivered via {via or 'unknown'}, not the relay-inbox bridge (this costs a model call "
+              "per message). Is `relay-inbox ensure` registered as a SessionStart/Stop hook, and does the session have a "
+              "messaging socket? See README, Quickstart.")
+        return 7
+    return 0 if verdict == "READ" else (5 if d is not None else 6)
+
+
+def die(msg, code=1):
+    print(f"relay: {msg}", file=sys.stderr)
+    sys.exit(code)
+
+
+def main():
+    a = sys.argv[1:]
+    if not a or a[0] in ("-h", "--help", "help"):
+        print(__doc__.split("USAGE", 1)[1].split("ENV", 1)[0].strip())
+        return 2 if not a else 0
+    cmds = {"send": cmd_send, "status": cmd_status, "ls": cmd_ls,
+            "sessions": cmd_sessions, "resolve": cmd_resolve, "reply": cmd_reply, "poll": cmd_poll, "ack": cmd_ack, "dash": cmd_dash,
+            "check": cmd_check, "inbox": relay_codex.cmd_inbox}
+    if a[0] not in cmds:
+        die(f"unknown command: {a[0]}", 1)
+    try:
+        return cmds[a[0]](a[1:]) or 0
+    except Unreachable as e:
+        die(f"cannot reach store: {e}", 3)
+    except config.ConfigError as e:
+        die(f"bad config: {e}", 1)
+    except RuntimeError as e:
+        die(f"store error (reached, but it answered with an error; retry): {str(e)[:300]}", 3)
+
+
+if __name__ == "__main__":
+    sys.exit(main())
